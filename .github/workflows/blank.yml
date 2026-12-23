@@ -1,3 +1,4 @@
+
 name: Build Nébula Admin APK
 
 on:
@@ -13,32 +14,45 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      # 1. Descargar repositorio
       - name: Clonar repositorio
         uses: actions/checkout@v4
 
+      # 2. Configurar Java
       - name: Configurar JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
+      # 3. Configurar Android SDK
       - name: Configurar Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'tools platform-tools'
+          packages: 'platform-tools'
 
+      # 4. Instalar Android API 37
       - name: Instalar Android API 37 y Build Tools
         run: |
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" || \
-            sdkmanager "platforms;android-37" "build-tools;37.0.0"
+          sdkmanager "platforms;android-37" "build-tools;37.0.0"
 
-      - name: Configurar Gradle 9.3.1
+      # 5. Configurar Gradle
+      - name: Configurar Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
 
-      - name: Crear debug.keystore si no existe
+      # 6. Preparar permisos de Gradle
+      - name: Preparar Gradle
+        run: |
+          if [ -f gradlew ]; then
+            sed -i 's/\r$//' gradlew
+            chmod +x gradlew
+          fi
+
+      # 7. Crear debug.keystore si no existe
+      - name: Crear debug.keystore
         run: |
           if [ ! -f debug.keystore ]; then
             keytool -genkey -v \
@@ -52,7 +66,8 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Generar .env desde GitHub Secrets (opcional)
+      # 8. Generar archivo .env
+      - name: Generar .env desde GitHub Secrets
         env:
           NEBULA_FIREBASE_API_KEY: ${{ secrets.NEBULA_FIREBASE_API_KEY }}
           NEBULA_FIREBASE_AUTH_DOMAIN: ${{ secrets.NEBULA_FIREBASE_AUTH_DOMAIN }}
@@ -65,9 +80,11 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+
         run: |
           python3 - <<'EOF'
           import os
+
           keys = [
               "NEBULA_FIREBASE_API_KEY",
               "NEBULA_FIREBASE_AUTH_DOMAIN",
@@ -81,7 +98,9 @@ jobs:
               "TELEGRAM_CHAT_ID",
               "GROQ_API_KEY",
           ]
+
           values = {}
+
           if os.path.exists(".env.example"):
               with open(".env.example", "r", encoding="utf-8") as f:
                   for line in f:
@@ -89,27 +108,41 @@ jobs:
                       if s and not s.startswith("#") and "=" in s:
                           k, v = s.split("=", 1)
                           values[k.strip()] = v.strip()
+
           for k in keys:
               env_val = os.environ.get(k, "").strip()
               if env_val:
                   values[k] = env_val
+
           with open(".env", "w", encoding="utf-8") as f:
               for k in keys:
                   if k in values:
                       f.write(f"{k}={values[k]}\n")
-          print(".env generado correctamente (claves:", len(values), ")")
+
+          print(".env generado correctamente.")
           EOF
 
+      # 9. Compilar APK Debug
       - name: Compilar APK Debug
         run: |
-          if [ -f gradle/wrapper/gradle-wrapper.jar ] && [ -f gradlew ]; then
-            sed -i 's/\r$//' gradlew
-            chmod +x gradlew
+          if [ -f gradlew ]; then
             ./gradlew assembleDebug --no-daemon --stacktrace
           else
             gradle assembleDebug --no-daemon --stacktrace
           fi
 
+      # 10. Comprobar APK
+      - name: Comprobar APK generado
+        run: |
+          echo "Buscando APK..."
+          find . -type f -path "*/build/outputs/apk/*/*.apk"
+
+          if ! find . -type f -path "*/build/outputs/apk/debug/*.apk" | grep -q .; then
+            echo "ERROR: No se encontró ningún APK Debug."
+            exit 1
+          fi
+
+      # 11. Subir APK Debug
       - name: Subir APK Debug como artefacto
         uses: actions/upload-artifact@v4
         with:
@@ -118,7 +151,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Compilar APK Release (opcional)
+      # 12. Compilar APK Release (opcional)
+      - name: Compilar APK Release
         id: release
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -126,22 +160,30 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
+
             echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+
             export KEYSTORE_PATH="${{ github.workspace }}/my-upload-key.jks"
-            if [ -f gradle/wrapper/gradle-wrapper.jar ] && [ -f gradlew ]; then
+
+            if [ -f gradlew ]; then
               ./gradlew assembleRelease --no-daemon --stacktrace
             else
               gradle assembleRelease --no-daemon --stacktrace
             fi
+
             echo "built=true" >> "$GITHUB_OUTPUT"
+
           else
+            echo "No hay keystore configurado. Se omite Release."
             echo "built=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # 13. Subir APK Release
       - name: Subir APK Release como artefacto
         if: steps.release.outputs.built == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: nebula-admin-release-apk
           path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
           retention-days: 30
