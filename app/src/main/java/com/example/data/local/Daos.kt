@@ -9,10 +9,23 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface UploadJobDao {
-    @Query("SELECT * FROM upload_jobs ORDER BY CASE status WHEN 'UPLOADING' THEN 0 WHEN 'RATE_LIMITED' THEN 1 WHEN 'QUEUED' THEN 2 WHEN 'UNMATCHED' THEN 3 WHEN 'ERROR' THEN 4 ELSE 5 END, createdAt DESC")
+    @Query(
+        "SELECT id, sourceKey, sourceUri, sourceName, workFolderName, isFolderSource, workId, workTitle, " +
+            "chapterId, chapterNumber, status, uploadedPages, totalPages, failedPages, retryCount, " +
+            "nextRetryAt, errorMessage, '[]' AS uploadedFileIdsJson, '[]' AS uploadedMessageIdsJson, " +
+            "createdAt, updatedAt FROM upload_jobs " +
+            "ORDER BY CASE status WHEN 'UPLOADING' THEN 0 WHEN 'RATE_LIMITED' THEN 1 WHEN 'QUEUED' THEN 2 WHEN 'UNMATCHED' THEN 3 WHEN 'ERROR' THEN 4 ELSE 5 END, createdAt DESC " +
+            "LIMIT 150"
+    )
     fun observeAll(): Flow<List<UploadJobEntity>>
 
-    @Query("SELECT * FROM upload_jobs WHERE workId = :workId ORDER BY chapterNumber DESC, createdAt DESC")
+    @Query(
+        "SELECT id, sourceKey, sourceUri, sourceName, workFolderName, isFolderSource, workId, workTitle, " +
+            "chapterId, chapterNumber, status, uploadedPages, totalPages, failedPages, retryCount, " +
+            "nextRetryAt, errorMessage, '[]' AS uploadedFileIdsJson, '[]' AS uploadedMessageIdsJson, " +
+            "createdAt, updatedAt FROM upload_jobs WHERE workId = :workId " +
+            "ORDER BY chapterNumber DESC, createdAt DESC LIMIT 150"
+    )
     fun observeByWork(workId: String): Flow<List<UploadJobEntity>>
 
     @Query("SELECT * FROM upload_jobs WHERE status IN ('QUEUED', 'UPLOADING', 'RATE_LIMITED') ORDER BY createdAt ASC LIMIT 1")
