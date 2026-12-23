@@ -29,7 +29,9 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.FormatListNumbered
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.AlertDialog
@@ -37,6 +39,8 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -95,6 +99,8 @@ fun WorkEditorScreen(
     onSaveWork: () -> Unit,
     onCreateSingleChapter: () -> Unit,
     onCreateBatchChapters: () -> Unit,
+    onUpdateChapterMeta: (String, Double, String) -> Unit,
+    onRenumberChapters: (List<Pair<String, Double>>) -> Unit,
     onDeleteChapter: (String) -> Unit,
     onDeleteAllChapters: () -> Unit,
     onImportMultiZips: (List<Uri>) -> Unit,
@@ -104,6 +110,8 @@ fun WorkEditorScreen(
     BackHandler(onBack = onBack)
 
     var showDeleteAllDialog by remember { mutableStateOf(false) }
+    var showRenumberDialog by remember { mutableStateOf(false) }
+    var chapterToEdit by remember { mutableStateOf<Chapter?>(null) }
     var activeChapterForZip by remember { mutableStateOf<Chapter?>(null) }
 
     val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -419,6 +427,15 @@ fun WorkEditorScreen(
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                        if (editor.chapters.isNotEmpty()) {
+                            Spacer(Modifier.height(10.dp))
+                            SecondaryActionButton(
+                                text = "Renumerar capítulos (ej. desde 0, 1, 2...)",
+                                onClick = { showRenumberDialog = true },
+                                icon = Icons.Rounded.FormatListNumbered,
+                                modifier = Modifier.fillMaxWidth().testTag("editor_renumber_chapters_button")
+                            )
+                        }
                     }
                 }
 
@@ -451,7 +468,11 @@ fun WorkEditorScreen(
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "Capítulo ${chapter.displayNumber}",
+                                            text = if (chapter.title.isNotBlank()) {
+                                                "Capítulo ${chapter.displayNumber} · ${chapter.title}"
+                                            } else {
+                                                "Capítulo ${chapter.displayNumber}"
+                                            },
                                             style = MaterialTheme.typography.titleMedium,
                                             color = NebulaText
                                         )
@@ -471,6 +492,13 @@ fun WorkEditorScreen(
                                         Text(infoText, style = MaterialTheme.typography.bodySmall, color = infoColor)
                                     }
                                     Row {
+                                        IconButton(onClick = { chapterToEdit = chapter }) {
+                                            Icon(
+                                                Icons.Rounded.Edit,
+                                                contentDescription = "Renombrar capítulo ${chapter.displayNumber}",
+                                                tint = NebulaGoldLight
+                                            )
+                                        }
                                         IconButton(onClick = {
                                             activeChapterForZip = chapter
                                             singleZipPicker.launch(arrayOf("*/*"))
@@ -536,6 +564,240 @@ fun WorkEditorScreen(
             }
         )
     }
+
+    chapterToEdit?.let { ch ->
+        EditChapterDialog(
+            chapter = ch,
+            allChapters = editor.chapters,
+            onDismiss = { chapterToEdit = null },
+            onConfirm = { newNum, newTitle ->
+                onUpdateChapterMeta(ch.id, newNum, newTitle)
+                chapterToEdit = null
+            }
+        )
+    }
+
+    if (showRenumberDialog) {
+        RenumberChaptersDialog(
+            chapters = editor.chapters,
+            onDismiss = { showRenumberDialog = false },
+            onConfirm = { updates ->
+                onRenumberChapters(updates)
+                showRenumberDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun EditChapterDialog(
+    chapter: Chapter,
+    allChapters: List<Chapter>,
+    onDismiss: () -> Unit,
+    onConfirm: (Double, String) -> Unit
+) {
+    var numberText by remember(chapter.id) { mutableStateOf(chapter.displayNumber) }
+    var titleText by remember(chapter.id) { mutableStateOf(chapter.title) }
+    val parsed = numberText.replace(",", ".").trim().toDoubleOrNull()
+    val duplicateExists = parsed != null && allChapters.any {
+        it.id != chapter.id && kotlin.math.abs(it.number - parsed) < 0.0001
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = NebulaSurface2,
+        title = { Text("Editar Capítulo ${chapter.displayNumber}", color = NebulaText) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                NebulaTextField(
+                    value = numberText,
+                    onValueChange = { numberText = it },
+                    label = "Número de capítulo (permite 0, 0.5, 1...)",
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                )
+                NebulaTextField(
+                    value = titleText,
+                    onValueChange = { titleText = it },
+                    label = "Título del capítulo (opcional)",
+                    placeholder = "Ej: Prólogo"
+                )
+                if (parsed == null || parsed < 0.0) {
+                    Text(
+                        "Introduce un número válido mayor o igual a 0.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NebulaRed
+                    )
+                } else if (duplicateExists) {
+                    Text(
+                        "Aviso: ya existe otro capítulo con el número ${ChapterNumberParser.formatNumber(parsed)}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = NebulaGoldLight
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = parsed != null && parsed >= 0.0,
+                onClick = {
+                    if (parsed != null && parsed >= 0.0) onConfirm(parsed, titleText)
+                }
+            ) {
+                Text("Guardar", color = if (parsed != null && parsed >= 0.0) NebulaGoldLight else NebulaMuted)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancelar", color = NebulaMuted)
+            }
+        }
+    )
+}
+
+@Composable
+private fun RenumberChaptersDialog(
+    chapters: List<Chapter>,
+    onDismiss: () -> Unit,
+    onConfirm: (List<Pair<String, Double>>) -> Unit
+) {
+    val sortedAsc = remember(chapters) { chapters.sortedBy { it.number } }
+    val currentMin = sortedAsc.firstOrNull()?.number ?: 1.0
+    var startText by remember {
+        mutableStateOf(if (currentMin >= 1.0) "0" else "1")
+    }
+    var sequentialMode by remember { mutableStateOf(false) }
+
+    val startNum = startText.replace(",", ".").trim().toDoubleOrNull()
+    val plannedUpdates = remember(sortedAsc, startNum, sequentialMode) {
+        if (startNum == null || startNum < 0.0 || sortedAsc.isEmpty()) {
+            emptyList()
+        } else if (sequentialMode) {
+            sortedAsc.mapIndexed { idx, ch -> ch.id to (startNum + idx) }
+        } else {
+            val delta = startNum - currentMin
+            sortedAsc.map { ch ->
+                val shifted = kotlin.math.round((ch.number + delta) * 1000.0) / 1000.0
+                ch.id to shifted
+            }
+        }
+    }
+    val hasNegative = plannedUpdates.any { it.second < 0.0 }
+    val canApply = plannedUpdates.isNotEmpty() && !hasNegative
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = NebulaSurface2,
+        title = { Text("Renumerar capítulos", color = NebulaText) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Cambia el número de inicio para toda la obra (${sortedAsc.size} capítulos).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NebulaMuted
+                )
+                NebulaTextField(
+                    value = startText,
+                    onValueChange = { startText = it },
+                    label = "Empezar desde",
+                    placeholder = "0",
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("0", "1").forEach { quick ->
+                        FilterChip(
+                            selected = startText.trim() == quick,
+                            onClick = { startText = quick },
+                            label = { Text("Desde $quick", style = MaterialTheme.typography.labelSmall) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = NebulaGold,
+                                selectedLabelColor = NebulaGoldInk,
+                                containerColor = NebulaBg,
+                                labelColor = NebulaMuted
+                            )
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !sequentialMode,
+                        onClick = { sequentialMode = false },
+                        label = { Text("Desplazar", style = MaterialTheme.typography.labelSmall) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = NebulaGold,
+                            selectedLabelColor = NebulaGoldInk,
+                            containerColor = NebulaBg,
+                            labelColor = NebulaMuted
+                        )
+                    )
+                    FilterChip(
+                        selected = sequentialMode,
+                        onClick = { sequentialMode = true },
+                        label = { Text("Secuencial", style = MaterialTheme.typography.labelSmall) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = NebulaGold,
+                            selectedLabelColor = NebulaGoldInk,
+                            containerColor = NebulaBg,
+                            labelColor = NebulaMuted
+                        )
+                    )
+                }
+                Text(
+                    text = if (sequentialMode) {
+                        "Asigna números seguidos (${startNum?.let(ChapterNumberParser::formatNumber) ?: "0"}, ${(startNum?.plus(1.0))?.let(ChapterNumberParser::formatNumber) ?: "1"}, ...)."
+                    } else {
+                        "Mantiene extras decimales (ej. 1.5 → 0.5 al empezar desde 0)."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NebulaMuted
+                )
+                if (plannedUpdates.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = NebulaBg,
+                        border = BorderStroke(1.dp, NebulaLine),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text("VISTA PREVIA", style = MaterialTheme.typography.labelSmall, color = NebulaMuted)
+                            Spacer(Modifier.height(4.dp))
+                            val previewCount = minOf(4, sortedAsc.size)
+                            for (i in 0 until previewCount) {
+                                val oldN = sortedAsc[i].displayNumber
+                                val newN = ChapterNumberParser.formatNumber(plannedUpdates[i].second)
+                                Text(
+                                    text = "Cap. $oldN  →  Cap. $newN",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = NebulaGoldLight
+                                )
+                            }
+                            if (sortedAsc.size > 4) {
+                                val lastOld = sortedAsc.last().displayNumber
+                                val lastNew = ChapterNumberParser.formatNumber(plannedUpdates.last().second)
+                                Text(
+                                    text = "... · Cap. $lastOld  →  Cap. $lastNew",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = NebulaMuted
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = canApply,
+                onClick = { onConfirm(plannedUpdates) }
+            ) {
+                Text("Aplicar", color = if (canApply) NebulaGoldLight else NebulaMuted)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancelar", color = NebulaMuted)
+            }
+        }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

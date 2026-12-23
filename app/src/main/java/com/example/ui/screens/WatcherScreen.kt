@@ -582,7 +582,11 @@ private fun AssignWorkDialog(
     var expanded by remember { mutableStateOf(false) }
     var chapterText by remember {
         mutableStateOf(
-            if (job.chapterNumber > 0.0) ChapterNumberParser.formatNumber(job.chapterNumber) else "1"
+            if (job.errorMessage.contains("No se detectó", ignoreCase = true)) {
+                "1"
+            } else {
+                ChapterNumberParser.formatNumber(job.chapterNumber)
+            }
         )
     }
 
@@ -637,7 +641,7 @@ private fun AssignWorkDialog(
             TextButton(onClick = {
                 val w = selectedWork
                 val ch = chapterText.replace(",", ".").toDoubleOrNull()
-                if (w != null && ch != null && ch > 0.0) {
+                if (w != null && ch != null && ch >= 0.0) {
                     onConfirm(w, ch)
                 }
             }) {
