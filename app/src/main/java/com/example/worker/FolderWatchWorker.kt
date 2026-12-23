@@ -7,25 +7,32 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.example.NebulaApplication
 import com.example.data.local.JobStatus
+import com.example.data.local.NebulaDatabase
 import com.example.data.local.ProcessedFileEntity
 import com.example.data.local.UploadJobEntity
 import com.example.data.local.WatcherLogEntity
 import com.example.data.model.ChapterNumberParser
 import com.example.data.model.TitleMatcher
+import com.example.data.model.Work
 
 /**
- * Worker de WorkManager que escanea la carpeta SAF configurada (persistente entre reinicios)
- * y encola automáticamente capítulos nuevos en Room.
+ * Worker de WorkManager que escanea recursivamente la carpeta SAF configurada
+ * (persistente entre reinicios) y encola automáticamente capítulos nuevos en Room.
  *
  * Estructuras soportadas dentro de la carpeta raíz vigilada:
- * 1) <Raíz>/<Nombre de la Obra>/Capitulo 1.cbz (o .zip)
- * 2) <Raíz>/<Nombre de la Obra>/Capitulo 1/001.jpg, 002.jpg...
- * 3) <Raíz>/<Nombre de la Obra> - Cap 1.cbz (o .zip)
+ * 1) <Raíz>/<Fuente>/<Nombre de la Obra>/capitulo1.cbz (o .zip)
+ *    Ej: Downloads/tmo/El Último Jugador del Apocalipsis/cap1.cbz
+ * 2) <Raíz>/<Fuente>/<Nombre de la Obra>/Cap 1/001.jpg, 002.jpg...
+ * 3) <Raíz>/<Nombre de la Obra>/Cap 1.cbz (sin subcarpeta de fuente)
+ * 4) <Raíz>/<Fuente>/<Nombre de la Obra> - Cap 1.cbz (archivo con nombre de obra)
  */
 class FolderWatchWorker(
     appContext: Context,
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
+
+    private var newlyQueued = 0
+    private var newlyUnmatched = 0
 
     override suspend fun doWork(): Result {
         val app = applicationContext as NebulaApplication
@@ -70,79 +77,16 @@ class FolderWatchWorker(
             emptyList()
         }
 
-        var newlyQueued = 0
-        var newlyUnmatched = 0
+        newlyQueued = 0
+        newlyUnmatched = 0
 
-        val topItems = rootDir.listFiles()
-        for (item in topItems) {
-            val itemName = item.name ?: continue
-            if (itemName.startsWith(".") || itemName.startsWith("__")) continue
-
-            if (item.isDirectory) {
-                val matchedWork = TitleMatcher.findBestWorkMatch(itemName, works)
-                val children = item.listFiles()
-
-                // Caso A: Subcarpeta de obra que contiene archivos .zip/.cbz o subcarpetas de capítulos
-                for (child in children) {
-                    val childName = child.name ?: continue
-                    if (childName.startsWith(".") || childName.startsWith("__")) continue
-
-                    if (child.isFile && ZipAndFolderExtractor.isArchiveFile(childName)) {
-                        val result = handleCandidate(
-                            db = db,
-                            uri = child.uri,
-                            fileName = childName,
-                            fileSize = child.length(),
-                            lastModified = child.lastModified(),
-                            workFolderName = itemName,
-                            isFolderSource = false,
-                            matchedWorkId = matchedWork?.id.orEmpty(),
-                            matchedWorkTitle = matchedWork?.title.orEmpty(),
-                            chapterNumber = ChapterNumberParser.extract(childName)
-                        )
-                        if (result == CandidateOutcome.QUEUED) newlyQueued++
-                        if (result == CandidateOutcome.UNMATCHED) newlyUnmatched++
-                    } else if (child.isDirectory) {
-                        val images = child.listFiles().filter { it.isFile && ZipAndFolderExtractor.isImageFile(it.name) }
-                        if (images.isNotEmpty()) {
-                            val result = handleCandidate(
-                                db = db,
-                                uri = child.uri,
-                                fileName = childName,
-                                fileSize = images.size.toLong(),
-                                lastModified = child.lastModified(),
-                                workFolderName = itemName,
-                                isFolderSource = true,
-                                matchedWorkId = matchedWork?.id.orEmpty(),
-                                matchedWorkTitle = matchedWork?.title.orEmpty(),
-                                chapterNumber = ChapterNumberParser.extract(childName),
-                                knownPageCount = images.size
-                            )
-                            if (result == CandidateOutcome.QUEUED) newlyQueued++
-                            if (result == CandidateOutcome.UNMATCHED) newlyUnmatched++
-                        }
-                    }
-                }
-            } else if (item.isFile && ZipAndFolderExtractor.isArchiveFile(itemName)) {
-                // Caso B: Archivo suelto en raíz: "Solo Leveling - Cap 12.cbz"
-                val matchedWork = TitleMatcher.findBestWorkMatch(itemName, works)
-                val chapterNum = extractChapterAfterWork(itemName, matchedWork?.title)
-                val result = handleCandidate(
-                    db = db,
-                    uri = item.uri,
-                    fileName = itemName,
-                    fileSize = item.length(),
-                    lastModified = item.lastModified(),
-                    workFolderName = "",
-                    isFolderSource = false,
-                    matchedWorkId = matchedWork?.id.orEmpty(),
-                    matchedWorkTitle = matchedWork?.title.orEmpty(),
-                    chapterNumber = chapterNum
-                )
-                if (result == CandidateOutcome.QUEUED) newlyQueued++
-                if (result == CandidateOutcome.UNMATCHED) newlyUnmatched++
-            }
-        }
+        scanDirectory(
+            db = db,
+            dir = rootDir,
+            ancestors = emptyList(),
+            works = works,
+            depth = 0
+        )
 
         settings.setLastScanTimestamp(System.currentTimeMillis())
 
@@ -174,11 +118,122 @@ class FolderWatchWorker(
         return Result.success()
     }
 
+    /**
+     * Recorre recursivamente hasta MAX_DEPTH niveles para soportar:
+     * Downloads / <fuente> / <obra> / capitulo1.cbz
+     * Downloads / <fuente> / <obra> / Cap 1 / 001.jpg ...
+     * Downloads / <obra> / capitulo1.cbz
+     */
+    private suspend fun scanDirectory(
+        db: NebulaDatabase,
+        dir: DocumentFile,
+        ancestors: List<String>,
+        works: List<Work>,
+        depth: Int
+    ) {
+        if (depth > MAX_SCAN_DEPTH) return
+        val children = try {
+            dir.listFiles()
+        } catch (_: Exception) {
+            return
+        }
+
+        for (child in children) {
+            val childName = child.name ?: continue
+            if (childName.startsWith(".") || childName.startsWith("__")) continue
+
+            if (child.isFile && ZipAndFolderExtractor.isArchiveFile(childName)) {
+                val (matchedWork, matchedFolder) = resolveWorkFromAncestorsOrFile(ancestors, childName, works)
+                val chapterNum = if (matchedFolder == null && matchedWork != null) {
+                    extractChapterAfterWork(childName, matchedWork.title)
+                } else {
+                    ChapterNumberParser.extract(childName)
+                }
+                val displayFolder = ancestors.joinToString(" / ")
+                val result = handleCandidate(
+                    db = db,
+                    uri = child.uri,
+                    fileName = childName,
+                    fileSize = child.length(),
+                    lastModified = child.lastModified(),
+                    workFolderName = displayFolder,
+                    isFolderSource = false,
+                    matchedWorkId = matchedWork?.id.orEmpty(),
+                    matchedWorkTitle = matchedWork?.title.orEmpty(),
+                    chapterNumber = chapterNum
+                )
+                if (result == CandidateOutcome.QUEUED) newlyQueued++
+                if (result == CandidateOutcome.UNMATCHED) newlyUnmatched++
+            } else if (child.isDirectory) {
+                val subItems = try {
+                    child.listFiles()
+                } catch (_: Exception) {
+                    emptyArray()
+                }
+                val imageCount = subItems.count { it.isFile && ZipAndFolderExtractor.isImageFile(it.name) }
+                val hasSubDirs = subItems.any { it.isDirectory && !(it.name.orEmpty().startsWith(".") || it.name.orEmpty().startsWith("__")) }
+                val hasArchives = subItems.any { it.isFile && ZipAndFolderExtractor.isArchiveFile(it.name) }
+
+                // Si esta carpeta contiene imágenes directamente y no es una carpeta de fuente/obra con subcarpetas de capítulos
+                if (imageCount > 0 && !hasArchives && !hasSubDirs) {
+                    val (matchedWork, _) = resolveWorkFromAncestorsOrFile(ancestors, childName, works)
+                    val displayFolder = ancestors.joinToString(" / ")
+                    val result = handleCandidate(
+                        db = db,
+                        uri = child.uri,
+                        fileName = childName,
+                        fileSize = imageCount.toLong(),
+                        lastModified = child.lastModified(),
+                        workFolderName = displayFolder,
+                        isFolderSource = true,
+                        matchedWorkId = matchedWork?.id.orEmpty(),
+                        matchedWorkTitle = matchedWork?.title.orEmpty(),
+                        chapterNumber = ChapterNumberParser.extract(childName),
+                        knownPageCount = imageCount
+                    )
+                    if (result == CandidateOutcome.QUEUED) newlyQueued++
+                    if (result == CandidateOutcome.UNMATCHED) newlyUnmatched++
+                } else {
+                    // Seguir bajando: puede ser carpeta de fuente (tmo, etc.) o carpeta de obra
+                    scanDirectory(
+                        db = db,
+                        dir = child,
+                        ancestors = ancestors + childName,
+                        works = works,
+                        depth = depth + 1
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Busca la obra coincidente empezando por la carpeta padre más cercana al archivo
+     * (ej: primero "El Último Jugador del Apocalipsis", luego "tmo"), y finalmente
+     * en el propio nombre del archivo.
+     */
+    private fun resolveWorkFromAncestorsOrFile(
+        ancestors: List<String>,
+        fileName: String,
+        works: List<Work>
+    ): Pair<Work?, String?> {
+        for (folderName in ancestors.asReversed()) {
+            val match = TitleMatcher.findBestWorkMatch(folderName, works)
+            if (match != null) {
+                return match to folderName
+            }
+        }
+        val fileMatch = TitleMatcher.findBestWorkMatch(fileName, works)
+        return fileMatch to null
+    }
+
     private fun extractChapterAfterWork(fileName: String, workTitle: String?): Double? {
         if (!workTitle.isNullOrBlank()) {
-            val idx = fileName.lowercase().indexOf(workTitle.lowercase())
+            val normFile = TitleMatcher.normalize(fileName)
+            val normWork = TitleMatcher.normalize(workTitle)
+            val idx = normFile.indexOf(normWork)
             if (idx >= 0) {
-                val remainder = fileName.substring(idx + workTitle.length)
+                val remainder = normFile.substring(idx + normWork.length).trim()
                 ChapterNumberParser.extract(remainder)?.let { return it }
             }
         }
@@ -186,7 +241,7 @@ class FolderWatchWorker(
     }
 
     private suspend fun handleCandidate(
-        db: com.example.data.local.NebulaDatabase,
+        db: NebulaDatabase,
         uri: Uri,
         fileName: String,
         fileSize: Long,
@@ -206,7 +261,11 @@ class FolderWatchWorker(
         val canAutoQueue = matchedWorkId.isNotBlank() && chapterNumber != null
         val initialStatus = if (canAutoQueue) JobStatus.QUEUED else JobStatus.UNMATCHED
         val errorMsg = when {
-            matchedWorkId.isBlank() -> "Obra no reconocida. Asígnala manualmente."
+            matchedWorkId.isBlank() -> if (workFolderName.isNotBlank()) {
+                "Carpeta \"$workFolderName\" no coincide con ninguna obra."
+            } else {
+                "Obra no reconocida. Asígnala manualmente."
+            }
             chapterNumber == null -> "No se detectó el número de capítulo."
             else -> ""
         }
@@ -239,22 +298,23 @@ class FolderWatchWorker(
             )
         )
 
+        val locationPrefix = if (workFolderName.isNotBlank()) "[$workFolderName] " else ""
         return if (canAutoQueue) {
             log(
                 db,
                 "INFO",
                 "Watcher",
-                "Encolado: $matchedWorkTitle — Cap. ${ChapterNumberParser.formatNumber(chapterNumber)} ($fileName)"
+                "Encolado: $matchedWorkTitle — Cap. ${ChapterNumberParser.formatNumber(chapterNumber)} ($locationPrefix$fileName)"
             )
             CandidateOutcome.QUEUED
         } else {
-            log(db, "WARN", "Watcher", "Sin asignar: $fileName ($errorMsg)")
+            log(db, "WARN", "Watcher", "Sin asignar: $locationPrefix$fileName ($errorMsg)")
             CandidateOutcome.UNMATCHED
         }
     }
 
     private suspend fun log(
-        db: com.example.data.local.NebulaDatabase,
+        db: NebulaDatabase,
         level: String,
         tag: String,
         message: String
@@ -266,5 +326,6 @@ class FolderWatchWorker(
 
     companion object {
         const val KEY_MANUAL_SCAN = "manual_scan"
+        private const val MAX_SCAN_DEPTH = 4
     }
 }

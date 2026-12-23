@@ -11,19 +11,14 @@ import com.example.NebulaApplication
 import com.example.data.local.JobStatus
 import com.example.data.local.WatcherLogEntity
 import com.example.data.model.ChapterNumberParser
-import com.example.data.remote.TelegramPermanentException
 import org.json.JSONArray
-import java.io.File
-import java.io.FileNotFoundException
-import java.util.zip.ZipFile
 
 /**
  * Sube capítulos en cola desde Room a Telegram y Firestore respetando:
- * - Acceso O(1) a cada página usando un único ZipFile abierto por capítulo (sin O(N²) ni ANR).
- * - Límite de 20 mensajes/minuto por chat (TelegramRateLimiter).
- * - Distinción entre errores permanentes (no reintenta en bucle) y transitorios (reintenta).
- * - Reanudación página a página si la app se cierra o cae la red.
- * - Limpieza automática de copias locales en filesDir/nebula_queue/ al finalizar.
+ * - Límite de 20 mensajes/minuto por chat (TelegramRateLimiter)
+ * - Reintentos automáticos en HTTP 429 / errores de red
+ * - Reanudación página a página si la app se cierra o cae la red
+ * - Modo Foreground Service (dataSync) con notificación de progreso real
  */
 class ChapterUploadWorker(
     appContext: Context,
@@ -44,6 +39,7 @@ class ChapterUploadWorker(
             return Result.failure()
         }
 
+        var processedCount = 0
         var shouldRetry = false
 
         while (!isStopped) {
@@ -52,28 +48,12 @@ class ChapterUploadWorker(
             val chLabel = ChapterNumberParser.formatNumber(job.chapterNumber)
             val displayTitle = "${job.workTitle.ifBlank { "Obra" }} · Cap. $chLabel"
 
-            var tempArchiveFile: File? = null
-            var zipFile: ZipFile? = null
-
             try {
-                // 1. Preparar acceso rápido al archivo / carpeta
-                val pages: List<PageDescriptor> = if (job.isFolderSource) {
+                // 1. Enumerar páginas en orden natural
+                val pages = if (job.isFolderSource) {
                     ZipAndFolderExtractor.listPagesFromFolder(applicationContext, sourceUri)
                 } else {
-                    val archiveFile = if (sourceUri.scheme == "file" && sourceUri.path != null) {
-                        val f = File(sourceUri.path!!)
-                        if (!f.exists()) {
-                            throw FileNotFoundException("El archivo importado ya no existe en el almacenamiento.")
-                        }
-                        f
-                    } else {
-                        // Archivo proveniente del watcher SAF: se copia UNA sola vez a temp para lectura O(1).
-                        ZipAndFolderExtractor.copyUriToTempArchive(applicationContext, sourceUri).also {
-                            tempArchiveFile = it
-                        }
-                    }
-                    zipFile = ZipFile(archiveFile)
-                    ZipAndFolderExtractor.listPagesFromZipFile(zipFile)
+                    ZipAndFolderExtractor.listPagesFromArchive(applicationContext, sourceUri)
                 }
 
                 if (pages.isEmpty()) {
@@ -84,7 +64,6 @@ class ChapterUploadWorker(
                             updatedAt = System.currentTimeMillis()
                         )
                     )
-                    ZipAndFolderExtractor.deleteLocalQueueFile(job.sourceUri)
                     log(db, "ERROR", "Upload", "$displayTitle: sin imágenes válidas.")
                     continue
                 }
@@ -94,7 +73,7 @@ class ChapterUploadWorker(
                     app.firestoreRepo.ensureChapterExists(config, job.workId, job.chapterNumber)
                 }
 
-                // 3. Reanudar desde páginas ya subidas
+                // 3. Reanudar desde páginas ya subidas (si hubo interrupción previa)
                 val uploadedFileIds = jsonToStringList(job.uploadedFileIdsJson).toMutableList()
                 val uploadedMsgIds = jsonToLongList(job.uploadedMessageIdsJson).toMutableList()
 
@@ -116,10 +95,9 @@ class ChapterUploadWorker(
                 )
 
                 val forceAsDoc = config.forceDocumentsUnder30Pages && pages.size < 30
-                var permanentFailure = false
-                var transientFailure = false
+                var failedThisRun = 0
 
-                // 4. Subir página por página con acceso O(1)
+                // 4. Subir página por página respetando el rate limit
                 for (index in uploadedFileIds.size until pages.size) {
                     if (isStopped) {
                         shouldRetry = true
@@ -131,8 +109,9 @@ class ChapterUploadWorker(
                         val bytes = if (job.isFolderSource && page.documentUri != null) {
                             ZipAndFolderExtractor.readUriBytes(applicationContext, page.documentUri)
                         } else {
-                            ZipAndFolderExtractor.readEntryBytes(
-                                zipFile ?: throw IllegalStateException("Archivo ZIP cerrado inesperadamente."),
+                            ZipAndFolderExtractor.readZipEntryBytes(
+                                applicationContext,
+                                sourceUri,
                                 page.zipEntryName.orEmpty()
                             )
                         }
@@ -180,51 +159,29 @@ class ChapterUploadWorker(
                             current = uploadedFileIds.size,
                             total = pages.size
                         )
-                    } catch (perm: Exception) {
-                        val isPerm = perm is TelegramPermanentException ||
-                            perm is SecurityException ||
-                            perm is FileNotFoundException ||
-                            perm is InvalidArchiveException ||
-                            perm is IllegalArgumentException
-
+                    } catch (pageErr: Exception) {
+                        failedThisRun++
                         log(
                             db,
                             "ERROR",
                             "Upload",
-                            "$displayTitle pág. ${index + 1} falló: ${perm.message}"
+                            "$displayTitle pág. ${index + 1} falló: ${pageErr.message}"
                         )
                         activeJob = activeJob.copy(
                             failedPages = activeJob.failedPages + 1,
-                            errorMessage = "Pág. ${index + 1}: ${perm.message ?: "Error"}",
+                            errorMessage = "Error en pág. ${index + 1}: ${pageErr.message}",
                             retryCount = activeJob.retryCount + 1,
                             updatedAt = System.currentTimeMillis()
                         )
-                        if (isPerm) {
-                            permanentFailure = true
-                        } else {
-                            transientFailure = true
-                        }
+                        db.uploadJobDao().update(activeJob)
                         break
                     }
                 }
 
                 if (isStopped) break
 
-                if (permanentFailure) {
-                    db.uploadJobDao().update(
-                        activeJob.copy(status = JobStatus.ERROR, updatedAt = System.currentTimeMillis())
-                    )
-                    NotificationHelper.notifyUploadComplete(
-                        applicationContext,
-                        "Error en $displayTitle",
-                        activeJob.errorMessage,
-                        NotificationHelper.NOTIF_WATCHER_ALERT_ID + (job.id.toInt() % 500)
-                    )
-                    continue
-                }
-
-                if (transientFailure) {
-                    val finalStatus = if (activeJob.retryCount < 4) JobStatus.QUEUED else JobStatus.ERROR
+                if (failedThisRun > 0) {
+                    val finalStatus = if (activeJob.retryCount < 5) JobStatus.QUEUED else JobStatus.ERROR
                     db.uploadJobDao().update(
                         activeJob.copy(status = finalStatus, updatedAt = System.currentTimeMillis())
                     )
@@ -259,7 +216,7 @@ class ChapterUploadWorker(
                     )
                 )
                 db.processedFileDao().updateStatus(job.sourceKey, JobStatus.DONE, job.id)
-                ZipAndFolderExtractor.deleteLocalQueueFile(job.sourceUri)
+                processedCount++
 
                 log(
                     db,
@@ -274,14 +231,8 @@ class ChapterUploadWorker(
                     NotificationHelper.NOTIF_WATCHER_ALERT_ID + (job.id.toInt() % 500)
                 )
             } catch (e: Exception) {
-                val isPermanent = e is InvalidArchiveException ||
-                    e is SecurityException ||
-                    e is FileNotFoundException ||
-                    e is TelegramPermanentException ||
-                    e is IllegalArgumentException
-
                 val nextRetry = job.retryCount + 1
-                val status = if (!isPermanent && nextRetry < 3) JobStatus.QUEUED else JobStatus.ERROR
+                val status = if (nextRetry < 4) JobStatus.QUEUED else JobStatus.ERROR
                 db.uploadJobDao().update(
                     job.copy(
                         status = status,
@@ -295,9 +246,6 @@ class ChapterUploadWorker(
                     shouldRetry = true
                     break
                 }
-            } finally {
-                try { zipFile?.close() } catch (_: Exception) {}
-                try { tempArchiveFile?.delete() } catch (_: Exception) {}
             }
         }
 
@@ -325,6 +273,7 @@ class ChapterUploadWorker(
         try {
             setForeground(info)
         } catch (_: Exception) {
+            // En Android 12+ si el sistema restringe iniciar foreground desde background, continúa normalmente
         }
     }
 
