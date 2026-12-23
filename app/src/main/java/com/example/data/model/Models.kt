@@ -143,7 +143,7 @@ object ChapterNumberParser {
             val match = pattern.find(base)
             if (match != null) {
                 val num = match.groupValues[1].toDoubleOrNull()
-                if (num != null && num > 0.0) return num
+                if (num != null && num >= 0.0) return num
             }
         }
         return null
