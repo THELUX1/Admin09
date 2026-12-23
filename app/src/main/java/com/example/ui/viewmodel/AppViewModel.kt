@@ -439,6 +439,44 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateChapterMeta(chapterId: String, newNumber: Double, newTitle: String) {
+        val workId = _uiState.value.workEditor.workId
+        if (workId.isBlank()) return
+        if (newNumber < 0.0) {
+            showToast("El número de capítulo debe ser 0 o mayor.", MessageTone.ERROR)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                firestoreRepo.updateChapterMeta(_uiState.value.config, workId, chapterId, newNumber, newTitle)
+                showToast("Capítulo actualizado a Cap. ${ChapterNumberParser.formatNumber(newNumber)}.", MessageTone.SUCCESS)
+                loadChapters(workId)
+            } catch (e: Exception) {
+                showToast("Error actualizando capítulo: ${e.message}", MessageTone.ERROR)
+            }
+        }
+    }
+
+    fun renumberChapters(updates: List<Pair<String, Double>>) {
+        val workId = _uiState.value.workEditor.workId
+        if (workId.isBlank() || updates.isEmpty()) return
+        if (updates.any { it.second < 0.0 }) {
+            showToast("Ningún capítulo puede quedar con número negativo.", MessageTone.ERROR)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                updateWorkEditor { it.copy(isLoadingChapters = true) }
+                firestoreRepo.renumberChapters(_uiState.value.config, workId, updates)
+                showToast("Se renumeraron ${updates.size} capítulo(s).", MessageTone.SUCCESS)
+                loadChapters(workId)
+            } catch (e: Exception) {
+                updateWorkEditor { it.copy(isLoadingChapters = false) }
+                showToast("Error renumerando capítulos: ${e.message}", MessageTone.ERROR)
+            }
+        }
+    }
+
     fun deleteChapter(chapterId: String) {
         val workId = _uiState.value.workEditor.workId
         if (workId.isBlank()) return
@@ -478,11 +516,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             var queued = 0
             var skipped = 0
+            var skippedExisting = 0
             var failed = 0
             var lastError = ""
             showToast("Preparando ${uris.size} archivo(s)...", MessageTone.INFO)
 
+            val config = _uiState.value.config
             withContext(Dispatchers.IO) {
+                val existingUploaded = if (config.isFirebaseConfigured) {
+                    try {
+                        firestoreRepo.fetchUploadedChapterNumbers(config, ed.workId)
+                    } catch (_: Exception) {
+                        emptySet()
+                    }
+                } else emptySet()
+
                 for (uri in uris) {
                     try {
                         val docFile = DocumentFile.fromSingleUri(app, uri)
@@ -490,6 +538,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         val chapterNum = ChapterNumberParser.extract(name)
                         if (chapterNum == null) {
                             skipped++
+                            continue
+                        }
+                        if (existingUploaded.any { kotlin.math.abs(it - chapterNum) < 0.0001 }) {
+                            skippedExisting++
                             continue
                         }
                         val localFile = ZipAndFolderExtractor.copyArchiveToLocalQueue(app, uri, name)
@@ -524,13 +576,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             if (queued > 0) {
-                WorkScheduler.enqueueUploadNow(app, _uiState.value.config.wifiOnlyUploads)
+                WorkScheduler.enqueueUploadNow(app, config.wifiOnlyUploads)
                 val extras = buildList {
+                    if (skippedExisting > 0) add("$skippedExisting ya existentes omitidos")
                     if (skipped > 0) add("$skipped sin número")
                     if (failed > 0) add("$failed con error")
                 }
                 val suffix = if (extras.isNotEmpty()) " (${extras.joinToString(", ")})" else ""
                 showToast("$queued capítulo(s) añadido(s) a la cola.$suffix", MessageTone.SUCCESS)
+            } else if (skippedExisting > 0 && failed == 0 && skipped == 0) {
+                showToast("Omitidos: los $skippedExisting capítulo(s) ya existen en Nébula.", MessageTone.INFO)
             } else if (failed > 0) {
                 showToast("Error al importar: $lastError", MessageTone.ERROR)
             } else {
