@@ -138,9 +138,15 @@ fun WatcherScreen(
         hasNotifPermission = granted
     }
 
-    val lastScanStr = if (uiState.lastScanTimestamp > 0L) {
-        SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(uiState.lastScanTimestamp))
-    } else "Nunca"
+    val lastScanStr = remember(uiState.lastScanTimestamp) {
+        if (uiState.lastScanTimestamp > 0L) {
+            SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(uiState.lastScanTimestamp))
+        } else "Nunca"
+    }
+    val logTimeFormatter = remember {
+        SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    }
+    val visibleLogs = remember(logs) { logs.take(40) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -354,7 +360,7 @@ fun WatcherScreen(
                 }
             }
         } else {
-            items(uploadJobs, key = { it.id }) { job ->
+            items(uploadJobs, key = { "job_${it.id}" }, contentType = { "job" }) { job ->
                 QueueJobCard(
                     job = job,
                     onAssign = { jobToAssign = job },
@@ -391,7 +397,7 @@ fun WatcherScreen(
                 }
             }
         } else {
-            items(logs.take(40), key = { it.id }) { entry ->
+            items(visibleLogs, key = { "log_${it.id}" }, contentType = { "log" }) { entry ->
                 val color = when (entry.level) {
                     "SUCCESS" -> NebulaGreen
                     "WARN" -> NebulaGoldLight
@@ -399,7 +405,7 @@ fun WatcherScreen(
                     else -> NebulaMuted
                 }
                 val timeStr = remember(entry.timestamp) {
-                    SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(entry.timestamp))
+                    logTimeFormatter.format(Date(entry.timestamp))
                 }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -417,6 +423,8 @@ fun WatcherScreen(
                             text = "[${entry.tag}] ${entry.message}",
                             style = MaterialTheme.typography.bodySmall,
                             color = color,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -529,7 +537,13 @@ private fun QueueJobCard(
 
         if (job.errorMessage.isNotBlank()) {
             Spacer(Modifier.height(4.dp))
-            Text(job.errorMessage, style = MaterialTheme.typography.bodySmall, color = if (job.status == JobStatus.ERROR) NebulaRed else NebulaGoldLight)
+            Text(
+                text = job.errorMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (job.status == JobStatus.ERROR) NebulaRed else NebulaGoldLight,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
         }
 
         Spacer(Modifier.height(8.dp))
