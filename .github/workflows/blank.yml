@@ -4,16 +4,23 @@ name: Build Nébula Admin APK
 on:
   push:
     branches: [ main, master ]
+
   pull_request:
     branches: [ main, master ]
+
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-apk:
+    name: Compilar Nébula Admin
     runs-on: ubuntu-latest
     timeout-minutes: 40
 
     steps:
+
       # 1. Descargar repositorio
       - name: Clonar repositorio
         uses: actions/checkout@v4
@@ -25,43 +32,85 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # 3. Configurar Android SDK
-      - name: Configurar Android SDK
-        uses: android-actions/setup-android@v3
-
-      # 4. Instalar paquetes exactos
-      - name: Instalar Android API 37.0
+      # 3. Comprobar Android SDK
+      # No usamos setup-android porque estaba intentando
+      # instalar automáticamente el paquete obsoleto "tools".
+      - name: Comprobar Android SDK
         run: |
-          yes | sdkmanager --licenses || true
+          echo "ANDROID_HOME=$ANDROID_HOME"
 
-          sdkmanager --install \
+          if [ -z "$ANDROID_HOME" ]; then
+            echo "ERROR: ANDROID_HOME no está configurado."
+            exit 1
+          fi
+
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
+            -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: No se encontró sdkmanager."
+            exit 1
+          fi
+
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "SDK encontrado: $SDKMANAGER"
+
+      # 4. Instalar Android API 37.0
+      - name: Instalar Android SDK
+        run: |
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" --install \
             "platform-tools" \
             "platforms;android-37.0" \
             "build-tools;37.0.0"
 
-          echo "SDK instalados:"
-          sdkmanager --list_installed
+          echo "Instalación finalizada."
 
-      # 5. Verificar archivos del proyecto
-      - name: Verificar proyecto
+          ls "$ANDROID_HOME/platforms/"
+
+      # 5. Crear alias de compatibilidad para Android API 37
+      - name: Preparar ruta Android API 37
         run: |
-          test -f gradlew || {
-            echo "ERROR: No existe gradlew"
-            exit 1
-          }
+          PLATFORM="$ANDROID_HOME/platforms"
 
-          test -f app/build.gradle.kts || {
-            echo "ERROR: No existe app/build.gradle.kts"
-            exit 1
-          }
+          if [ -d "$PLATFORM/android-37.0" ] && \
+             [ ! -e "$PLATFORM/android-37" ]; then
+            ln -s android-37.0 "$PLATFORM/android-37"
+          fi
 
-          chmod +x gradlew
+          ls -la "$PLATFORM"
 
       # 6. Configurar Gradle usando el Wrapper
       - name: Configurar Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # 7. Crear clave Debug
+      # 7. Verificar estructura del proyecto
+      - name: Verificar archivos
+        run: |
+          test -f gradlew || {
+            echo "ERROR: Falta gradlew."
+            exit 1
+          }
+
+          test -f gradle/wrapper/gradle-wrapper.properties || {
+            echo "ERROR: Falta gradle-wrapper.properties."
+            exit 1
+          }
+
+          test -f app/build.gradle.kts || {
+            echo "ERROR: Falta app/build.gradle.kts."
+            exit 1
+          }
+
+          test -f .env.example || {
+            echo "ERROR: Falta .env.example."
+            exit 1
+          }
+
+          chmod +x gradlew
+
+      # 8. Crear debug.keystore
       - name: Crear debug.keystore
         run: |
           if [ ! -f debug.keystore ]; then
@@ -76,8 +125,8 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      # 8. Generar .env
-      - name: Generar .env desde GitHub Secrets
+      # 9. Generar .env desde GitHub Secrets
+      - name: Generar archivo .env
         env:
           NEBULA_FIREBASE_API_KEY: ${{ secrets.NEBULA_FIREBASE_API_KEY }}
           NEBULA_FIREBASE_AUTH_DOMAIN: ${{ secrets.NEBULA_FIREBASE_AUTH_DOMAIN }}
@@ -95,7 +144,12 @@ jobs:
           python3 - <<'PY'
           import os
 
-          keys = [
+          filename = ".env.example"
+
+          with open(filename, "r", encoding="utf-8") as f:
+              lines = f.readlines()
+
+          secrets = [
               "NEBULA_FIREBASE_API_KEY",
               "NEBULA_FIREBASE_AUTH_DOMAIN",
               "NEBULA_FIREBASE_PROJECT_ID",
@@ -109,48 +163,72 @@ jobs:
               "GROQ_API_KEY",
           ]
 
-          values = {}
+          values = {
+              key: os.environ.get(key, "")
+              for key in secrets
+          }
 
-          for filename in [".env.example"]:
-              if os.path.exists(filename):
-                  with open(filename, encoding="utf-8") as f:
-                      for line in f:
-                          line = line.strip()
-                          if line and not line.startswith("#") and "=" in line:
-                              k, v = line.split("=", 1)
-                              values[k.strip()] = v.strip()
+          result = []
+          found = set()
 
-          for key in keys:
-              value = os.environ.get(key, "").strip()
-              if value:
-                  values[key] = value
+          for line in lines:
+              stripped = line.strip()
+
+              if "=" in stripped and not stripped.startswith("#"):
+                  key = stripped.split("=", 1)[0].strip()
+
+                  if key in values:
+                      value = values[key]
+                      if value:
+                          result.append(f"{key}={value}\n")
+                      else:
+                          result.append(line)
+                      found.add(key)
+                      continue
+
+              result.append(line)
+
+          for key, value in values.items():
+              if value and key not in found:
+                  result.append(f"{key}={value}\n")
 
           with open(".env", "w", encoding="utf-8") as f:
-              for key, value in values.items():
-                  f.write(f"{key}={value}\n")
+              f.writelines(result)
 
-          print("Archivo .env generado.")
+          print("Archivo .env generado correctamente.")
           PY
 
-      # 9. Compilar Debug
+      # 10. Mostrar versión de Gradle
+      - name: Verificar Gradle
+        run: ./gradlew --version
+
+      # 11. Compilar APK Debug
       - name: Compilar APK Debug
         run: |
           ./gradlew assembleDebug \
             --no-daemon \
             --stacktrace
 
-      # 10. Comprobar APK
-      - name: Verificar APK Debug
+      # 12. Comprobar APK
+      - name: Comprobar APK Debug
         run: |
-          find app/build/outputs/apk/debug -name "*.apk"
+          echo "Buscando APK generado..."
 
-          test -n "$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)" || {
+          find app/build/outputs/apk/debug \
+            -type f -name "*.apk"
+
+          APK=$(find app/build/outputs/apk/debug \
+            -type f -name "*.apk" | head -n 1)
+
+          if [ -z "$APK" ]; then
             echo "ERROR: No se generó el APK."
             exit 1
-          }
+          fi
 
-      # 11. Publicar Debug
-      - name: Subir APK Debug
+          echo "APK generado: $APK"
+
+      # 13. Subir APK Debug
+      - name: Publicar APK Debug
         uses: actions/upload-artifact@v4
         with:
           name: nebula-admin-debug-apk
@@ -158,9 +236,9 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # 12. Compilar Release si existe la firma
-      - name: Compilar APK Release
-        id: release
+      # 14. Comprobar si existe firma Release
+      - name: Comprobar firma Release
+        id: check-release
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -169,24 +247,31 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ] && \
              [ -n "$STORE_PASSWORD" ] && \
              [ -n "$KEY_PASSWORD" ]; then
-
-            echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
-
-            export KEYSTORE_PATH="${GITHUB_WORKSPACE}/my-upload-key.jks"
-
-            ./gradlew assembleRelease \
-              --no-daemon \
-              --stacktrace
-
-            echo "built=true" >> "$GITHUB_OUTPUT"
+            echo "available=true" >> "$GITHUB_OUTPUT"
           else
-            echo "No hay firma Release configurada."
-            echo "built=false" >> "$GITHUB_OUTPUT"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "Firma Release no configurada. Se omite."
           fi
 
-      # 13. Publicar Release
-      - name: Subir APK Release
-        if: steps.release.outputs.built == 'true'
+      # 15. Compilar APK Release
+      - name: Compilar APK Release
+        if: steps.check-release.outputs.available == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+
+          export KEYSTORE_PATH="${GITHUB_WORKSPACE}/my-upload-key.jks"
+
+          ./gradlew assembleRelease \
+            --no-daemon \
+            --stacktrace
+
+      # 16. Publicar APK Release
+      - name: Publicar APK Release
+        if: steps.check-release.outputs.available == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: nebula-admin-release-apk
