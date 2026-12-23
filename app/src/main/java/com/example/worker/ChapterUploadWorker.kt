@@ -55,6 +55,34 @@ class ChapterUploadWorker(
             var openedZipFile: ZipFile? = null
 
             try {
+                // 0. Verificación de seguridad: omitir si el capítulo ya tiene páginas subidas en Firestore
+                //    (solo cuando no es una subida explícita sobre un chapterId concreto desde el editor)
+                val existingChapter = if (job.chapterId.isBlank()) {
+                    app.firestoreRepo.findChapterByNumber(config, job.workId, job.chapterNumber)
+                } else null
+
+                if (existingChapter != null && existingChapter.pages.isNotEmpty() && job.uploadedPages == 0) {
+                    db.uploadJobDao().update(
+                        job.copy(
+                            chapterId = existingChapter.id,
+                            status = JobStatus.DONE,
+                            uploadedPages = existingChapter.pages.size,
+                            totalPages = existingChapter.pages.size,
+                            errorMessage = "Omitido: ya existe en Nébula (${existingChapter.pages.size} págs)",
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    db.processedFileDao().updateStatus(job.sourceKey, "SKIPPED_EXISTS", job.id)
+                    ZipAndFolderExtractor.deleteLocalQueueFile(job.sourceUri)
+                    log(
+                        db,
+                        "INFO",
+                        "Upload",
+                        "Omitido: $displayTitle ya existe en Nébula (${existingChapter.pages.size} páginas)."
+                    )
+                    continue
+                }
+
                 // 1. Preparar ZipFile único (si es archivo) y enumerar páginas en orden natural
                 val pages = if (job.isFolderSource) {
                     ZipAndFolderExtractor.listPagesFromFolder(applicationContext, sourceUri)
@@ -84,7 +112,7 @@ class ChapterUploadWorker(
 
                 // 2. Asegurar documento de capítulo en Firestore
                 val chapterId = job.chapterId.ifBlank {
-                    app.firestoreRepo.ensureChapterExists(config, job.workId, job.chapterNumber)
+                    existingChapter?.id ?: app.firestoreRepo.ensureChapterExists(config, job.workId, job.chapterNumber)
                 }
 
                 // 3. Reanudar desde páginas ya subidas (si hubo interrupción previa)

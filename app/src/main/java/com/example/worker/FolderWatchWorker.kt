@@ -33,6 +33,8 @@ class FolderWatchWorker(
 
     private var newlyQueued = 0
     private var newlyUnmatched = 0
+    private var newlySkippedExisting = 0
+    private val uploadedChaptersCache = mutableMapOf<String, Set<Double>>()
 
     override suspend fun doWork(): Result {
         val app = applicationContext as NebulaApplication
@@ -79,9 +81,13 @@ class FolderWatchWorker(
 
         newlyQueued = 0
         newlyUnmatched = 0
+        newlySkippedExisting = 0
+        uploadedChaptersCache.clear()
 
         scanDirectory(
             db = db,
+            app = app,
+            config = config,
             dir = rootDir,
             ancestors = emptyList(),
             works = works,
@@ -92,7 +98,8 @@ class FolderWatchWorker(
 
         when {
             newlyQueued > 0 -> {
-                log(db, "SUCCESS", "Watcher", "Escaneo completado: $newlyQueued capítulo(s) en cola, $newlyUnmatched sin asignar.")
+                val skippedSuffix = if (newlySkippedExisting > 0) ", $newlySkippedExisting ya existentes omitidos" else ""
+                log(db, "SUCCESS", "Watcher", "Escaneo completado: $newlyQueued capítulo(s) en cola, $newlyUnmatched sin asignar$skippedSuffix.")
                 NotificationHelper.notifyWatcher(
                     applicationContext,
                     "Nuevos capítulos detectados",
@@ -108,6 +115,9 @@ class FolderWatchWorker(
                     "Capítulos sin obra asignada",
                     "Hay $newlyUnmatched archivo(s) nuevos en tu carpeta que requieren asignar obra."
                 )
+            }
+            newlySkippedExisting > 0 -> {
+                log(db, "INFO", "Watcher", "Escaneo completado: $newlySkippedExisting capítulo(s) omitidos porque ya existen en Nébula.")
             }
             isManual -> {
                 log(db, "INFO", "Watcher", "Escaneo manual completado: sin archivos nuevos.")
@@ -126,6 +136,8 @@ class FolderWatchWorker(
      */
     private suspend fun scanDirectory(
         db: NebulaDatabase,
+        app: NebulaApplication,
+        config: com.example.data.model.NebulaConfig,
         dir: DocumentFile,
         ancestors: List<String>,
         works: List<Work>,
@@ -152,6 +164,8 @@ class FolderWatchWorker(
                 val displayFolder = ancestors.joinToString(" / ")
                 val result = handleCandidate(
                     db = db,
+                    app = app,
+                    config = config,
                     uri = child.uri,
                     fileName = childName,
                     fileSize = child.length(),
@@ -164,6 +178,7 @@ class FolderWatchWorker(
                 )
                 if (result == CandidateOutcome.QUEUED) newlyQueued++
                 if (result == CandidateOutcome.UNMATCHED) newlyUnmatched++
+                if (result == CandidateOutcome.SKIPPED_EXISTING) newlySkippedExisting++
             } else if (child.isDirectory) {
                 val subItems = try {
                     child.listFiles()
@@ -180,6 +195,8 @@ class FolderWatchWorker(
                     val displayFolder = ancestors.joinToString(" / ")
                     val result = handleCandidate(
                         db = db,
+                        app = app,
+                        config = config,
                         uri = child.uri,
                         fileName = childName,
                         fileSize = imageCount.toLong(),
@@ -193,10 +210,13 @@ class FolderWatchWorker(
                     )
                     if (result == CandidateOutcome.QUEUED) newlyQueued++
                     if (result == CandidateOutcome.UNMATCHED) newlyUnmatched++
+                    if (result == CandidateOutcome.SKIPPED_EXISTING) newlySkippedExisting++
                 } else {
                     // Seguir bajando: puede ser carpeta de fuente (tmo, etc.) o carpeta de obra
                     scanDirectory(
                         db = db,
+                        app = app,
+                        config = config,
                         dir = child,
                         ancestors = ancestors + childName,
                         works = works,
@@ -242,6 +262,8 @@ class FolderWatchWorker(
 
     private suspend fun handleCandidate(
         db: NebulaDatabase,
+        app: NebulaApplication,
+        config: com.example.data.model.NebulaConfig,
         uri: Uri,
         fileName: String,
         fileSize: Long,
@@ -256,6 +278,37 @@ class FolderWatchWorker(
         val sourceKey = "$uri|$fileSize|$lastModified"
         if (db.processedFileDao().existsByKey(sourceKey)) {
             return CandidateOutcome.SKIPPED
+        }
+
+        // Si el capítulo ya existe en Firestore con páginas subidas, omitirlo para no duplicar
+        if (matchedWorkId.isNotBlank() && chapterNumber != null && config.isFirebaseConfigured) {
+            val existingUploaded = uploadedChaptersCache.getOrPut(matchedWorkId) {
+                try {
+                    app.firestoreRepo.fetchUploadedChapterNumbers(config, matchedWorkId)
+                } catch (_: Exception) {
+                    emptySet()
+                }
+            }
+            if (existingUploaded.any { kotlin.math.abs(it - chapterNumber) < 0.0001 }) {
+                db.processedFileDao().insert(
+                    ProcessedFileEntity(
+                        sourceKey = sourceKey,
+                        sourceUri = uri.toString(),
+                        fileName = fileName,
+                        fileSize = fileSize,
+                        lastModified = lastModified,
+                        jobId = 0,
+                        status = "SKIPPED_EXISTS"
+                    )
+                )
+                log(
+                    db,
+                    "INFO",
+                    "Watcher",
+                    "Omitido: $matchedWorkTitle — Cap. ${ChapterNumberParser.formatNumber(chapterNumber)} ya existe en Nébula."
+                )
+                return CandidateOutcome.SKIPPED_EXISTING
+            }
         }
 
         val canAutoQueue = matchedWorkId.isNotBlank() && chapterNumber != null
@@ -322,7 +375,7 @@ class FolderWatchWorker(
         db.watcherLogDao().insert(WatcherLogEntity(level = level, tag = tag, message = message))
     }
 
-    private enum class CandidateOutcome { SKIPPED, QUEUED, UNMATCHED }
+    private enum class CandidateOutcome { SKIPPED, SKIPPED_EXISTING, QUEUED, UNMATCHED }
 
     companion object {
         const val KEY_MANUAL_SCAN = "manual_scan"
