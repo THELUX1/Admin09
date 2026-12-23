@@ -11,14 +11,17 @@ import com.example.NebulaApplication
 import com.example.data.local.JobStatus
 import com.example.data.local.WatcherLogEntity
 import com.example.data.model.ChapterNumberParser
+import com.example.data.remote.TelegramPermanentException
 import org.json.JSONArray
+import java.io.File
+import java.util.zip.ZipFile
 
 /**
  * Sube capítulos en cola desde Room a Telegram y Firestore respetando:
  * - Límite de 20 mensajes/minuto por chat (TelegramRateLimiter)
- * - Reintentos automáticos en HTTP 429 / errores de red
- * - Reanudación página a página si la app se cierra o cae la red
- * - Modo Foreground Service (dataSync) con notificación de progreso real
+ * - Lectura O(1) con un único ZipFile por capítulo
+ * - No reintento infinito ante errores permanentes (4xx / archivos inválidos)
+ * - Reanudación página a página y limpieza automática de copias temporales locales
  */
 class ChapterUploadWorker(
     appContext: Context,
@@ -48,12 +51,23 @@ class ChapterUploadWorker(
             val chLabel = ChapterNumberParser.formatNumber(job.chapterNumber)
             val displayTitle = "${job.workTitle.ifBlank { "Obra" }} · Cap. $chLabel"
 
+            var tempZipFile: File? = null
+            var openedZipFile: ZipFile? = null
+
             try {
-                // 1. Enumerar páginas en orden natural
+                // 1. Preparar ZipFile único (si es archivo) y enumerar páginas en orden natural
                 val pages = if (job.isFolderSource) {
                     ZipAndFolderExtractor.listPagesFromFolder(applicationContext, sourceUri)
                 } else {
-                    ZipAndFolderExtractor.listPagesFromArchive(applicationContext, sourceUri)
+                    val localFile = if (sourceUri.scheme == "file" && sourceUri.path != null) {
+                        File(sourceUri.path!!)
+                    } else {
+                        ZipAndFolderExtractor.copyArchiveToTempFile(applicationContext, sourceUri).also {
+                            tempZipFile = it
+                        }
+                    }
+                    openedZipFile = ZipFile(localFile)
+                    ZipAndFolderExtractor.listPagesFromZipFile(openedZipFile)
                 }
 
                 if (pages.isEmpty()) {
@@ -96,6 +110,7 @@ class ChapterUploadWorker(
 
                 val forceAsDoc = config.forceDocumentsUnder30Pages && pages.size < 30
                 var failedThisRun = 0
+                var permanentFailure = false
 
                 // 4. Subir página por página respetando el rate limit
                 for (index in uploadedFileIds.size until pages.size) {
@@ -109,9 +124,8 @@ class ChapterUploadWorker(
                         val bytes = if (job.isFolderSource && page.documentUri != null) {
                             ZipAndFolderExtractor.readUriBytes(applicationContext, page.documentUri)
                         } else {
-                            ZipAndFolderExtractor.readZipEntryBytes(
-                                applicationContext,
-                                sourceUri,
+                            ZipAndFolderExtractor.readZipFileEntryBytes(
+                                openedZipFile!!,
                                 page.zipEntryName.orEmpty()
                             )
                         }
@@ -159,6 +173,22 @@ class ChapterUploadWorker(
                             current = uploadedFileIds.size,
                             total = pages.size
                         )
+                    } catch (permErr: TelegramPermanentException) {
+                        failedThisRun++
+                        permanentFailure = true
+                        log(
+                            db,
+                            "ERROR",
+                            "Upload",
+                            "$displayTitle pág. ${index + 1} rechazada por Telegram: ${permErr.message}"
+                        )
+                        activeJob = activeJob.copy(
+                            failedPages = activeJob.failedPages + 1,
+                            errorMessage = "Telegram rechazó pág. ${index + 1}: ${permErr.message}",
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        db.uploadJobDao().update(activeJob)
+                        break
                     } catch (pageErr: Exception) {
                         failedThisRun++
                         log(
@@ -181,7 +211,7 @@ class ChapterUploadWorker(
                 if (isStopped) break
 
                 if (failedThisRun > 0) {
-                    val finalStatus = if (activeJob.retryCount < 5) JobStatus.QUEUED else JobStatus.ERROR
+                    val finalStatus = if (!permanentFailure && activeJob.retryCount < 4) JobStatus.QUEUED else JobStatus.ERROR
                     db.uploadJobDao().update(
                         activeJob.copy(status = finalStatus, updatedAt = System.currentTimeMillis())
                     )
@@ -216,6 +246,7 @@ class ChapterUploadWorker(
                     )
                 )
                 db.processedFileDao().updateStatus(job.sourceKey, JobStatus.DONE, job.id)
+                ZipAndFolderExtractor.deleteLocalQueueFile(job.sourceUri)
                 processedCount++
 
                 log(
@@ -231,8 +262,9 @@ class ChapterUploadWorker(
                     NotificationHelper.NOTIF_WATCHER_ALERT_ID + (job.id.toInt() % 500)
                 )
             } catch (e: Exception) {
+                val isPermanent = e is TelegramPermanentException || e is java.util.zip.ZipException
                 val nextRetry = job.retryCount + 1
-                val status = if (nextRetry < 4) JobStatus.QUEUED else JobStatus.ERROR
+                val status = if (!isPermanent && nextRetry < 4) JobStatus.QUEUED else JobStatus.ERROR
                 db.uploadJobDao().update(
                     job.copy(
                         status = status,
@@ -246,6 +278,9 @@ class ChapterUploadWorker(
                     shouldRetry = true
                     break
                 }
+            } finally {
+                try { openedZipFile?.close() } catch (_: Exception) {}
+                try { tempZipFile?.delete() } catch (_: Exception) {}
             }
         }
 
