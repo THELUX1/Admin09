@@ -254,6 +254,99 @@ class NebulaFirestoreRepo(private val context: Context) {
         invalidateClientCache(config)
     }
 
+    /**
+     * Devuelve el conjunto de números de capítulos que ya tienen al menos una página subida en Firestore.
+     */
+    suspend fun fetchUploadedChapterNumbers(config: NebulaConfig, workId: String): Set<Double> {
+        val snap = db(config)
+            .collection("works")
+            .document(workId)
+            .collection("chapters")
+            .get()
+            .await()
+
+        return snap.documents.mapNotNull { doc ->
+            val pages = doc.get("pages") as? List<*>
+            if (pages.isNullOrEmpty()) return@mapNotNull null
+            (doc.get("number") as? Number)?.toDouble()
+        }.toSet()
+    }
+
+    /**
+     * Busca un capítulo existente por número exacto (tolerancia 0.0001).
+     */
+    suspend fun findChapterByNumber(config: NebulaConfig, workId: String, chapterNumber: Double): Chapter? {
+        val snap = db(config)
+            .collection("works")
+            .document(workId)
+            .collection("chapters")
+            .get()
+            .await()
+
+        return snap.documents.firstOrNull { doc ->
+            val num = (doc.get("number") as? Number)?.toDouble()
+            num != null && kotlin.math.abs(num - chapterNumber) < 0.0001
+        }?.toChapter()
+    }
+
+    /**
+     * Actualiza el número y título de un capítulo individual.
+     */
+    suspend fun updateChapterMeta(
+        config: NebulaConfig,
+        workId: String,
+        chapterId: String,
+        newNumber: Double,
+        newTitle: String
+    ) {
+        db(config)
+            .collection("works")
+            .document(workId)
+            .collection("chapters")
+            .document(chapterId)
+            .update(
+                mapOf(
+                    "number" to newNumber,
+                    "title" to newTitle.trim(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            .await()
+
+        touchChapters(config, workId)
+        invalidateClientCache(config)
+    }
+
+    /**
+     * Renumera múltiples capítulos en lotes de 400 (ej. desplazar de 1..N a 0..N-1).
+     */
+    suspend fun renumberChapters(
+        config: NebulaConfig,
+        workId: String,
+        updates: List<Pair<String, Double>>
+    ) {
+        if (updates.isEmpty()) return
+        val firestore = db(config)
+        val col = firestore.collection("works").document(workId).collection("chapters")
+
+        updates.chunked(400).forEach { chunk ->
+            val batch = firestore.batch()
+            chunk.forEach { (chapterId, newNumber) ->
+                batch.update(
+                    col.document(chapterId),
+                    mapOf(
+                        "number" to newNumber,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+            batch.commit().await()
+        }
+
+        touchChapters(config, workId)
+        invalidateClientCache(config)
+    }
+
     suspend fun deleteChapter(
         config: NebulaConfig,
         workId: String,
