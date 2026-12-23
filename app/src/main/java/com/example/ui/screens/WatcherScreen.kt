@@ -280,7 +280,7 @@ fun WatcherScreen(
 
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = "Estructura soportada: <Carpeta>/<Nombre Obra>/Cap 1.cbz, <Carpeta>/<Nombre Obra>/Cap 1/*.jpg o <Carpeta>/<Obra> - Cap 1.cbz",
+                    text = "Estructura soportada: <Carpeta>/<Fuente>/<Obra>/capitulo1.cbz (ej: Downloads/tmo/El Último Jugador del Apocalipsis/cap1.cbz), carpetas de imágenes o <Obra>/cap1.cbz directo.",
                     style = MaterialTheme.typography.bodySmall,
                     color = NebulaMuted
                 )
