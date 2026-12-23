@@ -25,15 +25,22 @@ data class TelegramDeleteResult(
 )
 
 class TelegramRateLimitException(val retryAfterSeconds: Int, message: String) : IOException(message)
+class TelegramPermanentException(message: String) : IOException(message)
 
 class TelegramClient(
     private val rateLimiter: TelegramRateLimiter
 ) {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .writeTimeout(90, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
         .build()
+
+    companion object {
+        // Telegram sendPhoto limita a 10 MB; dejamos margen seguro en 9 MB.
+        private const val MAX_PHOTO_BYTES = 9 * 1024 * 1024
+        private const val MAX_DOCUMENT_BYTES = 49 * 1024 * 1024
+    }
 
     /**
      * Prueba la conectividad del bot con Telegram getMe.
@@ -49,13 +56,13 @@ class TelegramClient(
                 .build()
             httpClient.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
-                val json = JSONObject(body)
-                if (response.isSuccessful && json.optBoolean("ok")) {
+                val json = parseJsonSafely(body)
+                if (response.isSuccessful && json?.optBoolean("ok") == true) {
                     val user = json.optJSONObject("result")
                     val username = user?.optString("username").orEmpty()
                     Result.success("@$username")
                 } else {
-                    Result.failure(IOException(json.optString("description", "Token inválido")))
+                    Result.failure(IOException(json?.optString("description").orEmpty().ifBlank { "Token inválido (HTTP ${response.code})" }))
                 }
             }
         } catch (e: Exception) {
@@ -65,9 +72,10 @@ class TelegramClient(
 
     /**
      * Sube una imagen a Telegram respetando exactamente la lógica de telegram-utils.js:
-     * - Si forceAsDocument o es GIF o aspectRatio > 20 o width+height > 10000 -> sendDocument
-     * - En otro caso intenta sendPhoto, y si falla por dimensiones -> sendDocument
-     * - Respeta rate limit de 20 msg/min y reintenta en HTTP 429 usando retry_after.
+     * - Si forceAsDocument, GIF, > 9 MB, aspectRatio > 20 o width+height > 10000 -> sendDocument
+     * - En otro caso intenta sendPhoto, y si falla por dimensiones/proceso -> sendDocument
+     * - Respeta rate limit de 20 msg/min y reintenta en HTTP 429 / errores de red/5xx.
+     * - Errores permanentes (400/401/403/404) se propagan como TelegramPermanentException.
      */
     suspend fun uploadImage(
         botToken: String,
@@ -79,12 +87,19 @@ class TelegramClient(
         maxRetries: Int = 3,
         onRateLimitWait: (suspend (Int, String) -> Unit)? = null
     ): TelegramUploadResult = withContext(Dispatchers.IO) {
-        require(botToken.isNotBlank()) { "Falta el Bot Token de Telegram." }
-        require(chatId.isNotBlank()) { "Falta el Chat ID de Telegram." }
+        if (botToken.isBlank()) throw TelegramPermanentException("Falta el Bot Token de Telegram en Ajustes.")
+        if (chatId.isBlank()) throw TelegramPermanentException("Falta el Chat ID de Telegram en Ajustes.")
+        if (bytes.isEmpty()) throw TelegramPermanentException("La imagen '$fileName' está vacía (0 bytes).")
+        if (bytes.size > MAX_DOCUMENT_BYTES) {
+            throw TelegramPermanentException("La imagen '$fileName' supera el límite de 50 MB de Telegram.")
+        }
 
         val shouldSendAsDoc = forceAsDocument ||
+            bytes.size > MAX_PHOTO_BYTES ||
             mimeType.equals("image/gif", ignoreCase = true) ||
+            mimeType.equals("image/avif", ignoreCase = true) ||
             fileName.endsWith(".gif", ignoreCase = true) ||
+            fileName.endsWith(".avif", ignoreCase = true) ||
             requiresDocumentByDimensions(bytes)
 
         var attempt = 0
@@ -99,11 +114,13 @@ class TelegramClient(
                 } else {
                     try {
                         sendPhoto(botToken, chatId, bytes, fileName, mimeType)
-                    } catch (_: InvalidPhotoDimensionsException) {
+                    } catch (_: FallbackToDocumentException) {
                         rateLimiter.acquireSlot(chatId, onRateLimitWait)
                         sendDocument(botToken, chatId, bytes, fileName, mimeType)
                     }
                 }
+            } catch (e: TelegramPermanentException) {
+                throw e
             } catch (e: TelegramRateLimitException) {
                 if (attempt > maxRetries) throw e
                 onRateLimitWait?.invoke(e.retryAfterSeconds, "Telegram 429: esperando ${e.retryAfterSeconds}s")
@@ -124,12 +141,12 @@ class TelegramClient(
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             val w = opts.outWidth
             val h = opts.outHeight
-            if (w <= 0 || h <= 0) return false
+            if (w <= 0 || h <= 0) return true // Si Android no reconoce el formato, enviarlo como documento
             val maxDim = maxOf(w, h).toDouble()
             val minDim = minOf(w, h).toDouble()
             (maxDim / minDim) > 20.0 || (w + h) > 10_000
-        } catch (_: Exception) {
-            false
+        } catch (_: Throwable) {
+            true
         }
     }
 
@@ -140,7 +157,7 @@ class TelegramClient(
         fileName: String,
         mimeType: String
     ): TelegramUploadResult {
-        val safeName = ensureExtension(fileName, mimeType)
+        val safeName = sanitizeMultipartName(ensureExtension(fileName, mimeType))
         val safeMime = resolveMimeType(safeName, mimeType)
         val requestBody = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
@@ -178,11 +195,20 @@ class TelegramClient(
 
             val description = json?.optString("description").orEmpty()
             if (description.contains("PHOTO_INVALID_DIMENSIONS", ignoreCase = true) ||
-                description.contains("width and height", ignoreCase = true)
+                description.contains("width and height", ignoreCase = true) ||
+                description.contains("IMAGE_PROCESS_FAILED", ignoreCase = true) ||
+                description.contains("PHOTO_SAVE_FILE_INVALID", ignoreCase = true) ||
+                description.contains("FILE_BIG", ignoreCase = true) ||
+                description.contains("too big", ignoreCase = true)
             ) {
-                throw InvalidPhotoDimensionsException(description)
+                throw FallbackToDocumentException(description)
             }
-            throw IOException(description.ifBlank { "Error al subir foto a Telegram (HTTP ${response.code})" })
+
+            val errText = description.ifBlank { "Error al subir foto a Telegram (HTTP ${response.code})" }
+            if (response.code in 400..499) {
+                throw TelegramPermanentException(errText)
+            }
+            throw IOException(errText)
         }
     }
 
@@ -193,7 +219,7 @@ class TelegramClient(
         fileName: String,
         mimeType: String
     ): TelegramUploadResult {
-        val safeName = ensureExtension(fileName, mimeType)
+        val safeName = sanitizeMultipartName(ensureExtension(fileName, mimeType))
         val safeMime = resolveMimeType(safeName, mimeType)
         val requestBody = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
@@ -223,10 +249,10 @@ class TelegramClient(
             if (response.isSuccessful && json?.optBoolean("ok") == true) {
                 val result = json.getJSONObject("result")
                 val doc = result.optJSONObject("document")
-                    ?: throw IOException("Telegram no devolvió documento en la respuesta.")
+                    ?: throw TelegramPermanentException("Telegram no devolvió documento en la respuesta.")
                 val fileId = doc.optString("file_id")
                 if (fileId.isBlank()) {
-                    throw IOException("Telegram no devolvió file_id del documento.")
+                    throw TelegramPermanentException("Telegram no devolvió file_id del documento.")
                 }
                 return TelegramUploadResult(
                     fileId = fileId,
@@ -235,7 +261,11 @@ class TelegramClient(
             }
 
             val description = json?.optString("description").orEmpty()
-            throw IOException(description.ifBlank { "Error al subir documento a Telegram (HTTP ${response.code})" })
+            val errText = description.ifBlank { "Error al subir documento a Telegram (HTTP ${response.code})" }
+            if (response.code in 400..499) {
+                throw TelegramPermanentException(errText)
+            }
+            throw IOException(errText)
         }
     }
 
@@ -295,6 +325,10 @@ class TelegramClient(
         return "$trimmed.$ext"
     }
 
+    private fun sanitizeMultipartName(name: String): String {
+        return name.replace(Regex("""[\r\n"\\/]"""), "_").take(120).ifBlank { "page.jpg" }
+    }
+
     private fun resolveMimeType(fileName: String, fallback: String): String {
         return when (fileName.substringAfterLast('.', "").lowercase()) {
             "jpg", "jpeg" -> "image/jpeg"
@@ -312,5 +346,5 @@ class TelegramClient(
         null
     }
 
-    private class InvalidPhotoDimensionsException(message: String) : IOException(message)
+    private class FallbackToDocumentException(message: String) : IOException(message)
 }
