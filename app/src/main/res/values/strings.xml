@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Nébula Admin</string>
+    <string name="notification_channel_uploads_name">Subidas a Telegram</string>
+    <string name="notification_channel_uploads_desc">Progreso en tiempo real de capítulos subiéndose a Telegram y Firestore</string>
+    <string name="notification_channel_watcher_name">Vigilancia de carpetas</string>
+    <string name="notification_channel_watcher_desc">Avisos cuando se detectan nuevos capítulos o errores en la cola</string>
+</resources>

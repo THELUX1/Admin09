@@ -1,0 +1,6 @@
+{
+  "name": "Nébula Admin",
+  "description": "Panel de administración Android para Nébula: gestiona obras, capítulos y tienda, y vigila carpetas en segundo plano para subir nuevos capítulos automáticamente a Firestore y Telegram.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
