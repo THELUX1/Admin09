@@ -2,6 +2,7 @@ package com.example.worker
 
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import com.example.data.model.ChapterNumberParser
 import com.example.data.model.NebulaConstants
@@ -218,5 +219,42 @@ object ZipAndFolderExtractor {
     fun readUriBytes(context: Context, uri: Uri): ByteArray {
         return context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             ?: throw IllegalStateException("No se pudo leer el archivo: $uri")
+    }
+
+    fun getZipEntrySize(zipFile: ZipFile, targetEntryName: String): Long {
+        return zipFile.getEntry(targetEntryName)?.size ?: -1L
+    }
+
+    fun extractZipEntryToFile(zipFile: ZipFile, targetEntryName: String, destFile: File): Long {
+        val entry = zipFile.getEntry(targetEntryName)
+            ?: throw IOException("No se encontró la página '$targetEntryName' en el ZIP/CBZ.")
+        zipFile.getInputStream(entry).use { input ->
+            destFile.outputStream().buffered(64 * 1024).use { out ->
+                return input.copyTo(out, bufferSize = 64 * 1024)
+            }
+        }
+    }
+
+    fun getUriFileSize(context: Context, uri: Uri): Long {
+        return try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (idx >= 0 && !cursor.isNull(idx)) cursor.getLong(idx) else -1L
+                } else -1L
+            } ?: -1L
+        } catch (_: Exception) {
+            -1L
+        }
+    }
+
+    fun copyUriToFile(context: Context, uri: Uri, destFile: File): Long {
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw IOException("No se pudo abrir el archivo: $uri")
+        input.use { raw ->
+            destFile.outputStream().buffered(64 * 1024).use { out ->
+                return raw.copyTo(out, bufferSize = 64 * 1024)
+            }
+        }
     }
 }

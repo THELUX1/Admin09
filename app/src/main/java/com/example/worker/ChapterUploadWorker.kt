@@ -2,6 +2,8 @@ package com.example.worker
 
 import android.content.Context
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapRegionDecoder
 import android.net.Uri
 import android.os.Build
 import androidx.work.CoroutineWorker
@@ -12,16 +14,20 @@ import com.example.data.local.JobStatus
 import com.example.data.local.WatcherLogEntity
 import com.example.data.model.ChapterNumberParser
 import com.example.data.remote.TelegramPermanentException
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 import java.io.File
+import java.io.IOException
+import java.util.UUID
 import java.util.zip.ZipFile
 
 /**
  * Sube capítulos en cola desde Room a Telegram y Firestore respetando:
  * - Límite de 20 mensajes/minuto por chat (TelegramRateLimiter)
- * - Lectura O(1) con un único ZipFile por capítulo
- * - No reintento infinito ante errores permanentes (4xx / archivos inválidos)
- * - Reanudación página a página y limpieza automática de copias temporales locales
+ * - División automática de imágenes > 15 MB en segmentos verticales de ~2000 px (WebP alta calidad)
+ * - Espera de 2 segundos tras completar cada segmento antes del siguiente
+ * - Checkpoints atómicos para evitar subir dos veces el mismo segmento ante reintentos
+ * - Compatibilidad total con el formato anterior para imágenes <= 15 MB
  */
 class ChapterUploadWorker(
     appContext: Context,
@@ -55,13 +61,19 @@ class ChapterUploadWorker(
             var openedZipFile: ZipFile? = null
 
             try {
+                // Cargar checkpoint si existe (para reanudar páginas/segmentos sin duplicar subidas)
+                var checkpoint = UploadCheckpointStore.load(applicationContext, job.id)
+
                 // 0. Verificación de seguridad: omitir si el capítulo ya tiene páginas subidas en Firestore
                 //    (solo cuando no es una subida explícita sobre un chapterId concreto desde el editor)
                 val existingChapter = if (job.chapterId.isBlank()) {
                     app.firestoreRepo.findChapterByNumber(config, job.workId, job.chapterNumber)
                 } else null
 
-                if (existingChapter != null && existingChapter.pages.isNotEmpty() && job.uploadedPages == 0) {
+                val hasPartialProgress = job.uploadedPages > 0 ||
+                    (checkpoint != null && (checkpoint.completedPages.isNotEmpty() || checkpoint.inProgressPage != null))
+
+                if (existingChapter != null && existingChapter.pages.isNotEmpty() && !hasPartialProgress) {
                     db.uploadJobDao().update(
                         job.copy(
                             chapterId = existingChapter.id,
@@ -73,6 +85,7 @@ class ChapterUploadWorker(
                         )
                     )
                     db.processedFileDao().updateStatus(job.sourceKey, "SKIPPED_EXISTS", job.id)
+                    UploadCheckpointStore.delete(applicationContext, job.id)
                     ZipAndFolderExtractor.deleteLocalQueueFile(job.sourceUri)
                     log(
                         db,
@@ -115,14 +128,31 @@ class ChapterUploadWorker(
                     existingChapter?.id ?: app.firestoreRepo.ensureChapterExists(config, job.workId, job.chapterNumber)
                 }
 
-                // 3. Reanudar desde páginas ya subidas (si hubo interrupción previa)
-                val uploadedFileIds = jsonToStringList(job.uploadedFileIdsJson).toMutableList()
-                val uploadedMsgIds = jsonToLongList(job.uploadedMessageIdsJson).toMutableList()
+                // 3. Reanudar desde checkpoint (o migrar progreso previo de Room si no había checkpoint)
+                if (checkpoint == null) {
+                    val legacyFileIds = jsonToStringList(job.uploadedFileIdsJson)
+                    val legacyMsgIds = jsonToLongList(job.uploadedMessageIdsJson)
+                    val seededPages = legacyFileIds.mapIndexed { idx, fileId ->
+                        val pageDesc = pages.getOrNull(idx)
+                        PageUploadMeta(
+                            index = idx,
+                            originalImageId = ImageSegmenter.buildOriginalImageId(idx, pageDesc?.displayName ?: "page_$idx"),
+                            type = PageUploadMeta.TYPE_NORMAL,
+                            format = pageDesc?.let { ImageSegmenter.formatExtensionFromMime(it.mimeType, it.displayName) } ?: "jpg",
+                            fileId = fileId,
+                            messageId = legacyMsgIds.getOrElse(idx) { 0L }
+                        )
+                    }
+                    checkpoint = JobUploadCheckpoint(completedPages = seededPages)
+                }
+
+                val completedPages = checkpoint.completedPages.sortedBy { it.index }.toMutableList()
+                var currentInProgress = checkpoint.inProgressPage
 
                 var activeJob = job.copy(
                     chapterId = chapterId,
                     totalPages = pages.size,
-                    uploadedPages = uploadedFileIds.size,
+                    uploadedPages = completedPages.size,
                     status = JobStatus.UPLOADING,
                     errorMessage = "",
                     updatedAt = System.currentTimeMillis()
@@ -131,8 +161,8 @@ class ChapterUploadWorker(
 
                 updateForeground(
                     title = "Subiendo $displayTitle",
-                    subtitle = "${uploadedFileIds.size}/${pages.size} páginas",
-                    current = uploadedFileIds.size,
+                    subtitle = "${completedPages.size}/${pages.size} páginas",
+                    current = completedPages.size,
                     total = pages.size
                 )
 
@@ -140,99 +170,347 @@ class ChapterUploadWorker(
                 var failedThisRun = 0
                 var permanentFailure = false
 
-                // 4. Subir página por página respetando el rate limit
-                for (index in uploadedFileIds.size until pages.size) {
+                // 4. Subir página por página (normal si <= 15 MB, segmentada automáticamente si > 15 MB)
+                for (index in completedPages.size until pages.size) {
                     if (isStopped) {
                         shouldRetry = true
                         break
                     }
 
                     val page = pages[index]
+                    val originalImageId = ImageSegmenter.buildOriginalImageId(index, page.displayName)
+                    var tempImageFile: File? = null
+                    var regionDecoder: BitmapRegionDecoder? = null
+                    var fallbackBitmap: Bitmap? = null
+
                     try {
-                        val bytes = if (job.isFolderSource && page.documentUri != null) {
-                            ZipAndFolderExtractor.readUriBytes(applicationContext, page.documentUri)
+                        val knownSize = if (job.isFolderSource && page.documentUri != null) {
+                            ZipAndFolderExtractor.getUriFileSize(applicationContext, page.documentUri)
                         } else {
-                            ZipAndFolderExtractor.readZipFileEntryBytes(
-                                openedZipFile!!,
-                                page.zipEntryName.orEmpty()
-                            )
+                            ZipAndFolderExtractor.getZipEntrySize(openedZipFile!!, page.zipEntryName.orEmpty())
                         }
 
-                        val result = app.telegramClient.uploadImage(
-                            botToken = config.telegramBotToken,
-                            chatId = config.telegramChatId,
-                            bytes = bytes,
-                            fileName = page.displayName,
-                            mimeType = page.mimeType,
-                            forceAsDocument = forceAsDoc,
-                            maxRetries = 3,
-                            onRateLimitWait = { waitSec, reason ->
+                        var normalBytes: ByteArray? = null
+                        var useSegmented = false
+
+                        if (knownSize in 0L..ImageSegmenter.SEGMENT_THRESHOLD_BYTES) {
+                            // Flujo normal exacto sin cambios para imágenes <= 15 MB
+                            normalBytes = if (job.isFolderSource && page.documentUri != null) {
+                                ZipAndFolderExtractor.readUriBytes(applicationContext, page.documentUri)
+                            } else {
+                                ZipAndFolderExtractor.readZipFileEntryBytes(openedZipFile!!, page.zipEntryName.orEmpty())
+                            }
+                        } else {
+                            // Transmitir a disco para no saturar RAM con imágenes grandes o de tamaño desconocido
+                            val extracted = File(
+                                applicationContext.cacheDir,
+                                "page_${job.id}_${index}_${UUID.randomUUID()}.img"
+                            )
+                            tempImageFile = extracted
+                            val actualSize = if (job.isFolderSource && page.documentUri != null) {
+                                ZipAndFolderExtractor.copyUriToFile(applicationContext, page.documentUri, extracted)
+                            } else {
+                                ZipAndFolderExtractor.extractZipEntryToFile(
+                                    openedZipFile!!,
+                                    page.zipEntryName.orEmpty(),
+                                    extracted
+                                )
+                            }
+                            if (ImageSegmenter.needsSegmentation(actualSize)) {
+                                useSegmented = true
+                            } else {
+                                normalBytes = extracted.readBytes()
+                            }
+                        }
+
+                        if (!useSegmented) {
+                            val bytes = normalBytes ?: throw IOException("No se pudo leer la imagen ${index + 1}.")
+                            val result = app.telegramClient.uploadImage(
+                                botToken = config.telegramBotToken,
+                                chatId = config.telegramChatId,
+                                bytes = bytes,
+                                fileName = page.displayName,
+                                mimeType = page.mimeType,
+                                forceAsDocument = forceAsDoc,
+                                maxRetries = 3,
+                                onRateLimitWait = { waitSec, reason ->
+                                    activeJob = activeJob.copy(
+                                        status = JobStatus.RATE_LIMITED,
+                                        errorMessage = "$reason (${waitSec}s)",
+                                        updatedAt = System.currentTimeMillis()
+                                    )
+                                    db.uploadJobDao().update(activeJob)
+                                    updateForeground(
+                                        title = "Esperando límite · $displayTitle",
+                                        subtitle = "$reason — reanudando en ${waitSec}s",
+                                        current = completedPages.size,
+                                        total = pages.size
+                                    )
+                                }
+                            )
+
+                            val pageMeta = PageUploadMeta(
+                                index = index,
+                                originalImageId = originalImageId,
+                                type = PageUploadMeta.TYPE_NORMAL,
+                                format = ImageSegmenter.formatExtensionFromMime(page.mimeType, page.displayName),
+                                fileId = result.fileId,
+                                messageId = result.messageId
+                            )
+                            completedPages.add(pageMeta)
+                            currentInProgress = null
+                            checkpoint = JobUploadCheckpoint(completedPages = completedPages, inProgressPage = null)
+                            UploadCheckpointStore.save(applicationContext, job.id, checkpoint)
+
+                            activeJob = activeJob.copy(
+                                status = JobStatus.UPLOADING,
+                                uploadedPages = completedPages.size,
+                                errorMessage = "",
+                                uploadedFileIdsJson = stringListToJson(checkpoint.toFlatFileIds()),
+                                uploadedMessageIdsJson = longListToJson(checkpoint.toFlatMessageIds()),
+                                updatedAt = System.currentTimeMillis()
+                            )
+                            db.uploadJobDao().update(activeJob)
+
+                            updateForeground(
+                                title = "Subiendo $displayTitle",
+                                subtitle = "${completedPages.size}/${pages.size} páginas",
+                                current = completedPages.size,
+                                total = pages.size
+                            )
+                        } else {
+                            // ===== PROCESAMIENTO AUTOMÁTICO POR SEGMENTOS (> 15 MB) =====
+                            val imageFile = tempImageFile
+                                ?: throw IOException("Archivo temporal ausente para segmentar página ${index + 1}.")
+                            val plan = ImageSegmenter.planSegments(imageFile, originalImageId)
+
+                            val savedSegmentsByIndex = mutableMapOf<Int, SegmentUploadMeta>()
+                            val existingPartial = currentInProgress
+                            if (existingPartial != null &&
+                                existingPartial.pageIndex == index &&
+                                existingPartial.originalImageId == plan.originalImageId &&
+                                existingPartial.segmentCount == plan.segmentCount &&
+                                existingPartial.originalWidth == plan.originalWidth &&
+                                existingPartial.originalHeight == plan.originalHeight
+                            ) {
+                                existingPartial.uploadedSegments.forEach { seg ->
+                                    if (seg.fileId.isNotBlank() && seg.index in 0 until plan.segmentCount) {
+                                        savedSegmentsByIndex[seg.index] = seg
+                                    }
+                                }
+                            } else {
+                                currentInProgress = InProgressSegmentedPage(
+                                    pageIndex = index,
+                                    originalImageId = plan.originalImageId,
+                                    originalWidth = plan.originalWidth,
+                                    originalHeight = plan.originalHeight,
+                                    segmentCount = plan.segmentCount,
+                                    format = plan.targetFormat,
+                                    uploadedSegments = emptyList()
+                                )
+                                checkpoint = JobUploadCheckpoint(completedPages = completedPages, inProgressPage = currentInProgress)
+                                UploadCheckpointStore.save(applicationContext, job.id, checkpoint)
+                            }
+
+                            if (savedSegmentsByIndex.isEmpty()) {
+                                log(
+                                    db,
+                                    "INFO",
+                                    "Upload",
+                                    "$displayTitle pág. ${index + 1} >15 MB (${plan.originalWidth}x${plan.originalHeight}): dividiendo en ${plan.segmentCount} segmentos WebP."
+                                )
+                            } else {
+                                log(
+                                    db,
+                                    "INFO",
+                                    "Upload",
+                                    "$displayTitle pág. ${index + 1}: reanudando desde segmento ${savedSegmentsByIndex.size + 1}/${plan.segmentCount}."
+                                )
+                            }
+
+                            regionDecoder = ImageSegmenter.openRegionDecoderOrNull(imageFile)
+                            val fallbackProvider: () -> Bitmap = {
+                                fallbackBitmap ?: ImageSegmenter.decodeFullOrientedBitmap(
+                                    imageFile,
+                                    plan.exifOrientation
+                                ).also { fallbackBitmap = it }
+                            }
+
+                            var pageInterrupted = false
+                            for (slice in plan.slices) {
+                                if (savedSegmentsByIndex.containsKey(slice.index)) {
+                                    // Segmento ya subido en un intento previo: no volver a subir
+                                    continue
+                                }
+                                if (isStopped) {
+                                    shouldRetry = true
+                                    pageInterrupted = true
+                                    break
+                                }
+
+                                val segProgressText = "Pág. ${index + 1}/${pages.size} · seg. ${slice.index + 1}/${plan.segmentCount}"
                                 activeJob = activeJob.copy(
-                                    status = JobStatus.RATE_LIMITED,
-                                    errorMessage = "$reason (${waitSec}s)",
+                                    status = JobStatus.UPLOADING,
+                                    errorMessage = "Dividiendo y subiendo $segProgressText",
                                     updatedAt = System.currentTimeMillis()
                                 )
                                 db.uploadJobDao().update(activeJob)
                                 updateForeground(
-                                    title = "Esperando límite · $displayTitle",
-                                    subtitle = "$reason — reanudando en ${waitSec}s",
-                                    current = uploadedFileIds.size,
+                                    title = "Subiendo $displayTitle",
+                                    subtitle = segProgressText,
+                                    current = completedPages.size,
                                     total = pages.size
                                 )
+
+                                val webpBytes = ImageSegmenter.encodeSegmentToWebp(
+                                    imageFile = imageFile,
+                                    plan = plan,
+                                    slice = slice,
+                                    regionDecoder = regionDecoder,
+                                    fallbackFullBitmap = fallbackProvider
+                                )
+                                val segFileName = "${plan.originalImageId}_seg_${slice.index.toString().padStart(3, '0')}.webp"
+
+                                val segUpload = app.telegramClient.uploadImage(
+                                    botToken = config.telegramBotToken,
+                                    chatId = config.telegramChatId,
+                                    bytes = webpBytes,
+                                    fileName = segFileName,
+                                    mimeType = ImageSegmenter.OUTPUT_MIME_TYPE,
+                                    forceAsDocument = forceAsDoc,
+                                    maxRetries = 3,
+                                    onRateLimitWait = { waitSec, reason ->
+                                        activeJob = activeJob.copy(
+                                            status = JobStatus.RATE_LIMITED,
+                                            errorMessage = "$segProgressText · $reason (${waitSec}s)",
+                                            updatedAt = System.currentTimeMillis()
+                                        )
+                                        db.uploadJobDao().update(activeJob)
+                                        updateForeground(
+                                            title = "Esperando límite · $displayTitle",
+                                            subtitle = "$segProgressText — $reason (${waitSec}s)",
+                                            current = completedPages.size,
+                                            total = pages.size
+                                        )
+                                    }
+                                )
+
+                                val segMeta = SegmentUploadMeta(
+                                    index = slice.index,
+                                    fileId = segUpload.fileId,
+                                    messageId = segUpload.messageId,
+                                    yStart = slice.yStart,
+                                    yEnd = slice.yEnd,
+                                    height = slice.height,
+                                    width = plan.originalWidth,
+                                    format = plan.targetFormat,
+                                    originalImageId = plan.originalImageId
+                                )
+                                savedSegmentsByIndex[slice.index] = segMeta
+
+                                // Guardar inmediatamente el segmento en disco para impedir subidas duplicadas
+                                currentInProgress = InProgressSegmentedPage(
+                                    pageIndex = index,
+                                    originalImageId = plan.originalImageId,
+                                    originalWidth = plan.originalWidth,
+                                    originalHeight = plan.originalHeight,
+                                    segmentCount = plan.segmentCount,
+                                    format = plan.targetFormat,
+                                    uploadedSegments = savedSegmentsByIndex.values.sortedBy { it.index }
+                                )
+                                checkpoint = JobUploadCheckpoint(
+                                    completedPages = completedPages,
+                                    inProgressPage = currentInProgress
+                                )
+                                UploadCheckpointStore.save(applicationContext, job.id, checkpoint)
+
+                                // Esperar 2 segundos después de completar cada subida antes de iniciar la siguiente
+                                val hasMoreUploads = slice.index < plan.segmentCount - 1 || index < pages.size - 1
+                                if (hasMoreUploads && !isStopped) {
+                                    delay(SEGMENT_POST_UPLOAD_WAIT_MS)
+                                }
                             }
-                        )
 
-                        uploadedFileIds.add(result.fileId)
-                        uploadedMsgIds.add(result.messageId)
+                            if (pageInterrupted || savedSegmentsByIndex.size != plan.segmentCount) {
+                                break
+                            }
 
-                        activeJob = activeJob.copy(
-                            status = JobStatus.UPLOADING,
-                            uploadedPages = uploadedFileIds.size,
-                            errorMessage = "",
-                            uploadedFileIdsJson = stringListToJson(uploadedFileIds),
-                            uploadedMessageIdsJson = longListToJson(uploadedMsgIds),
-                            updatedAt = System.currentTimeMillis()
-                        )
-                        db.uploadJobDao().update(activeJob)
+                            // Marcar imagen como completada SOLO cuando TODOS los segmentos estén subidos
+                            val orderedSegments = savedSegmentsByIndex.values.sortedBy { it.index }
+                            val segmentedPageMeta = PageUploadMeta(
+                                index = index,
+                                originalImageId = plan.originalImageId,
+                                type = PageUploadMeta.TYPE_SEGMENTED,
+                                format = plan.targetFormat,
+                                originalWidth = plan.originalWidth,
+                                originalHeight = plan.originalHeight,
+                                segmentCount = plan.segmentCount,
+                                segments = orderedSegments
+                            )
+                            completedPages.add(segmentedPageMeta)
+                            currentInProgress = null
+                            checkpoint = JobUploadCheckpoint(completedPages = completedPages, inProgressPage = null)
+                            UploadCheckpointStore.save(applicationContext, job.id, checkpoint)
 
-                        updateForeground(
-                            title = "Subiendo $displayTitle",
-                            subtitle = "${uploadedFileIds.size}/${pages.size} páginas",
-                            current = uploadedFileIds.size,
-                            total = pages.size
-                        )
+                            activeJob = activeJob.copy(
+                                status = JobStatus.UPLOADING,
+                                uploadedPages = completedPages.size,
+                                errorMessage = "",
+                                uploadedFileIdsJson = stringListToJson(checkpoint.toFlatFileIds()),
+                                uploadedMessageIdsJson = longListToJson(checkpoint.toFlatMessageIds()),
+                                updatedAt = System.currentTimeMillis()
+                            )
+                            db.uploadJobDao().update(activeJob)
+
+                            updateForeground(
+                                title = "Subiendo $displayTitle",
+                                subtitle = "${completedPages.size}/${pages.size} páginas",
+                                current = completedPages.size,
+                                total = pages.size
+                            )
+                        }
                     } catch (permErr: TelegramPermanentException) {
                         failedThisRun++
                         permanentFailure = true
+                        val segInfo = currentInProgress?.takeIf { it.pageIndex == index }?.let {
+                            " (seg. ${it.uploadedSegments.size + 1}/${it.segmentCount})"
+                        }.orEmpty()
                         log(
                             db,
                             "ERROR",
                             "Upload",
-                            "$displayTitle pág. ${index + 1} rechazada por Telegram: ${permErr.message}"
+                            "$displayTitle pág. ${index + 1}$segInfo rechazada por Telegram: ${permErr.message}"
                         )
                         activeJob = activeJob.copy(
                             failedPages = activeJob.failedPages + 1,
-                            errorMessage = "Telegram rechazó pág. ${index + 1}: ${permErr.message}",
+                            errorMessage = "Telegram rechazó pág. ${index + 1}$segInfo: ${permErr.message}",
                             updatedAt = System.currentTimeMillis()
                         )
                         db.uploadJobDao().update(activeJob)
                         break
                     } catch (pageErr: Exception) {
                         failedThisRun++
+                        val segInfo = currentInProgress?.takeIf { it.pageIndex == index }?.let {
+                            " (seg. ${it.uploadedSegments.size + 1}/${it.segmentCount})"
+                        }.orEmpty()
                         log(
                             db,
                             "ERROR",
                             "Upload",
-                            "$displayTitle pág. ${index + 1} falló: ${pageErr.message}"
+                            "$displayTitle pág. ${index + 1}$segInfo falló: ${pageErr.message}"
                         )
                         activeJob = activeJob.copy(
                             failedPages = activeJob.failedPages + 1,
-                            errorMessage = "Error en pág. ${index + 1}: ${pageErr.message}",
+                            errorMessage = "Error en pág. ${index + 1}$segInfo: ${pageErr.message}",
                             retryCount = activeJob.retryCount + 1,
                             updatedAt = System.currentTimeMillis()
                         )
                         db.uploadJobDao().update(activeJob)
                         break
+                    } finally {
+                        try { regionDecoder?.recycle() } catch (_: Exception) {}
+                        try { fallbackBitmap?.let { if (!it.isRecycled) it.recycle() } } catch (_: Exception) {}
+                        try { tempImageFile?.delete() } catch (_: Exception) {}
                     }
                 }
 
@@ -250,43 +528,72 @@ class ChapterUploadWorker(
                     NotificationHelper.notifyUploadComplete(
                         applicationContext,
                         "Error subiendo $displayTitle",
-                        "Se subieron ${uploadedFileIds.size}/${pages.size} páginas. Reintenta desde Vigilancia.",
+                        "Se completaron ${completedPages.size}/${pages.size} páginas. Reintenta desde Vigilancia para reanudar sin duplicados.",
                         NotificationHelper.NOTIF_WATCHER_ALERT_ID + (job.id.toInt() % 500)
                     )
                     continue
                 }
 
-                // 5. Guardar páginas en Firestore + invalidar caché web
+                // 5. Validar integridad completa antes de guardar en Firestore
+                val finalCheckpoint = JobUploadCheckpoint(completedPages = completedPages, inProgressPage = null)
+                val validationError = finalCheckpoint.validateForFirestore(pages.size)
+                if (validationError != null) {
+                    db.uploadJobDao().update(
+                        activeJob.copy(
+                            status = JobStatus.ERROR,
+                            errorMessage = validationError,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    log(db, "ERROR", "Upload", "$displayTitle verificación fallida: $validationError")
+                    continue
+                }
+
+                val flatFileIds = finalCheckpoint.toFlatFileIds()
+                val flatMsgIds = finalCheckpoint.toFlatMessageIds()
+                val pageMetadata = if (finalCheckpoint.hasAnySegmentedPage()) {
+                    finalCheckpoint.completedPages.sortedBy { it.index }.map { it.toFirestoreMap() }
+                } else {
+                    null
+                }
+
+                // 6. Guardar en Firestore (sin campo extra si todas las imágenes fueron <= 15 MB)
                 app.firestoreRepo.saveChapterPages(
                     config = config,
                     workId = job.workId,
                     chapterId = chapterId,
-                    pages = uploadedFileIds,
-                    pageMessageIds = uploadedMsgIds
+                    pages = flatFileIds,
+                    pageMessageIds = flatMsgIds,
+                    pageMetadata = pageMetadata
                 )
 
                 db.uploadJobDao().update(
                     activeJob.copy(
                         status = JobStatus.DONE,
-                        uploadedPages = uploadedFileIds.size,
+                        uploadedPages = completedPages.size,
                         errorMessage = "",
+                        uploadedFileIdsJson = stringListToJson(flatFileIds),
+                        uploadedMessageIdsJson = longListToJson(flatMsgIds),
                         updatedAt = System.currentTimeMillis()
                     )
                 )
                 db.processedFileDao().updateStatus(job.sourceKey, JobStatus.DONE, job.id)
+                UploadCheckpointStore.delete(applicationContext, job.id)
                 ZipAndFolderExtractor.deleteLocalQueueFile(job.sourceUri)
                 processedCount++
 
+                val segCount = finalCheckpoint.completedPages.count { it.isSegmented }
+                val segSuffix = if (segCount > 0) ", $segCount segmentada(s)" else ""
                 log(
                     db,
                     "SUCCESS",
                     "Upload",
-                    "$displayTitle publicado (${uploadedFileIds.size} páginas)."
+                    "$displayTitle publicado (${completedPages.size} páginas$segSuffix)."
                 )
                 NotificationHelper.notifyUploadComplete(
                     applicationContext,
                     "Capítulo publicado",
-                    "$displayTitle (${uploadedFileIds.size} páginas) ya está disponible en Nébula.",
+                    "$displayTitle (${completedPages.size} páginas) ya está disponible en Nébula.",
                     NotificationHelper.NOTIF_WATCHER_ALERT_ID + (job.id.toInt() % 500)
                 )
             } catch (e: Exception) {
@@ -366,4 +673,8 @@ class ChapterUploadWorker(
     }
 
     private fun longListToJson(list: List<Long>): String = JSONArray(list).toString()
+
+    companion object {
+        private const val SEGMENT_POST_UPLOAD_WAIT_MS = 2_000L
+    }
 }
