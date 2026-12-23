@@ -763,8 +763,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val job = db.uploadJobDao().getById(jobId)
             db.uploadJobDao().updateStatus(jobId, JobStatus.CANCELLED, "Cancelado por el usuario")
-            if (job != null) {
-                withContext(Dispatchers.IO) {
+            withContext(Dispatchers.IO) {
+                com.example.worker.UploadCheckpointStore.delete(app, jobId)
+                if (job != null) {
                     ZipAndFolderExtractor.deleteLocalQueueFile(job.sourceUri)
                 }
             }
@@ -776,8 +777,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val job = db.uploadJobDao().getById(jobId)
             db.uploadJobDao().deleteById(jobId)
-            if (job != null) {
-                withContext(Dispatchers.IO) {
+            withContext(Dispatchers.IO) {
+                com.example.worker.UploadCheckpointStore.delete(app, jobId)
+                if (job != null) {
                     ZipAndFolderExtractor.deleteLocalQueueFile(job.sourceUri)
                 }
             }
