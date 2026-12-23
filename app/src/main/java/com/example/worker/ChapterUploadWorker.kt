@@ -317,7 +317,7 @@ class ChapterUploadWorker(
                                     db,
                                     "INFO",
                                     "Upload",
-                                    "$displayTitle pág. ${index + 1} >5 MB (${plan.originalWidth}x${plan.originalHeight}): dividiendo en ${plan.segmentCount} segmentos WebP."
+                                    "$displayTitle pág. ${index + 1} >1 MB (${plan.originalWidth}x${plan.originalHeight}): dividiendo en ${plan.segmentCount} segmentos WebP."
                                 )
                             } else {
                                 log(

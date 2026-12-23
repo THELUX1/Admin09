@@ -43,7 +43,7 @@ data class ImageSegmentationPlan(
  */
 object ImageSegmenter {
 
-    const val SEGMENT_THRESHOLD_BYTES: Long = 5L * 1024L * 1024L
+    const val SEGMENT_THRESHOLD_BYTES: Long = 1L * 1024L * 1024L
     const val TARGET_SEGMENT_HEIGHT_PX: Int = 2_000
     const val WEBP_QUALITY: Int = 90
     const val OUTPUT_FORMAT: String = "webp"
