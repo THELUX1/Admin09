@@ -190,6 +190,8 @@ object ChapterNumberParser {
 }
 
 object TitleMatcher {
+    private val bracketTagRegex = Regex("""\[[^\]]*\]|\([^\)]*\)""")
+
     fun normalize(raw: String): String {
         val decomposed = Normalizer.normalize(raw.trim().lowercase(Locale.ROOT), Normalizer.Form.NFD)
         return decomposed
@@ -198,22 +200,58 @@ object TitleMatcher {
             .trim()
     }
 
+    private fun stripTags(raw: String): String =
+        raw.replace(bracketTagRegex, " ").trim()
+
     fun findBestWorkMatch(folderOrFileName: String, works: List<Work>): Work? {
-        val normalizedInput = normalize(folderOrFileName)
-        if (normalizedInput.isBlank()) return null
+        if (works.isEmpty()) return null
+
+        val normRaw = normalize(folderOrFileName)
+        val normStripped = normalize(stripTags(folderOrFileName))
+        val candidates = listOf(normRaw, normStripped).filter { it.isNotBlank() }.distinct()
+        if (candidates.isEmpty()) return null
 
         // 1. Coincidencia exacta con título o títulos alternativos
-        works.firstOrNull { work ->
-            normalize(work.title) == normalizedInput ||
-                work.altTitles.any { normalize(it) == normalizedInput }
-        }?.let { return it }
+        for (candidate in candidates) {
+            works.firstOrNull { work ->
+                normalize(work.title) == candidate ||
+                    work.altTitles.any { normalize(it) == candidate }
+            }?.let { return it }
+        }
 
-        // 2. Coincidencia por prefijo (ej: "Solo Leveling - Cap 12.cbz")
-        return works
-            .filter { work ->
-                val nTitle = normalize(work.title)
-                nTitle.length >= 3 && (normalizedInput.startsWith(nTitle) || normalizedInput.contains(nTitle))
-            }
-            .maxByOrNull { normalize(it.title).length }
+        // 2. Coincidencia contenida con límite de palabra (título o altTitles, mínimo 4 chars)
+        val boundaryMatch = works.mapNotNull { work ->
+            val allNames = (listOf(work.title) + work.altTitles)
+                .map { normalize(it) }
+                .filter { it.length >= 4 }
+            val bestLen = allNames.mapNotNull { nTitle ->
+                val wordBoundary = Regex("""(?:^|\s)${Regex.escape(nTitle)}(?:$|\s)""")
+                val matched = candidates.any { c -> wordBoundary.containsMatchIn(c) }
+                if (matched) nTitle.length else null
+            }.maxOrNull()
+            if (bestLen != null) work to bestLen else null
+        }.maxByOrNull { it.second }?.first
+
+        if (boundaryMatch != null) return boundaryMatch
+
+        // 3. Coincidencia alta por palabras (tolerante a sufijos de fuentes como "tmo", "manhwa", "esp")
+        val inputTokens = normStripped.split(" ").filter { it.length >= 2 }.toSet()
+        if (inputTokens.isEmpty()) return null
+
+        return works.mapNotNull { work ->
+            val bestScore = (listOf(work.title) + work.altTitles).maxOfOrNull { name ->
+                val nameTokens = normalize(name).split(" ").filter { it.length >= 2 }.toSet()
+                if (nameTokens.size < 2) {
+                    0.0
+                } else {
+                    val overlap = nameTokens.intersect(inputTokens).size.toDouble()
+                    val recall = overlap / nameTokens.size
+                    val precision = overlap / inputTokens.size
+                    if (recall >= 0.85 && precision >= 0.5) recall * 0.7 + precision * 0.3 else 0.0
+                }
+            } ?: 0.0
+            if (bestScore > 0.0) work to bestScore else null
+        }.maxByOrNull { it.second }?.first
     }
 }
+
