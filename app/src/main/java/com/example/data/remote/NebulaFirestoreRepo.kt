@@ -234,20 +234,24 @@ class NebulaFirestoreRepo(private val context: Context) {
         workId: String,
         chapterId: String,
         pages: List<String>,
-        pageMessageIds: List<Long>
+        pageMessageIds: List<Long>,
+        pageMetadata: List<Map<String, Any?>>? = null
     ) {
+        val payload = hashMapOf<String, Any?>(
+            "pages" to pages,
+            "pageMessageIds" to pageMessageIds,
+            "updatedAt" to FieldValue.serverTimestamp()
+        )
+        if (!pageMetadata.isNullOrEmpty()) {
+            payload["pageMetadata"] = pageMetadata
+        }
+
         db(config)
             .collection("works")
             .document(workId)
             .collection("chapters")
             .document(chapterId)
-            .update(
-                mapOf(
-                    "pages" to pages,
-                    "pageMessageIds" to pageMessageIds,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
+            .update(payload)
             .await()
 
         touchChapters(config, workId)
