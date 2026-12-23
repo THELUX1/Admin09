@@ -208,6 +208,8 @@ private fun NebulaAdminApp(viewModel: AppViewModel) {
                         onSaveWork = viewModel::saveWork,
                         onCreateSingleChapter = viewModel::createSingleChapter,
                         onCreateBatchChapters = viewModel::createBatchChapters,
+                        onUpdateChapterMeta = viewModel::updateChapterMeta,
+                        onRenumberChapters = viewModel::renumberChapters,
                         onDeleteChapter = viewModel::deleteChapter,
                         onDeleteAllChapters = viewModel::deleteAllChapters,
                         onImportMultiZips = viewModel::enqueueManualZips,
