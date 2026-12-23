@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import java.util.zip.ZipFile
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as NebulaApplication
@@ -297,10 +298,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val (fileName, mime, bytes) = withContext(Dispatchers.IO) {
                     val docFile = DocumentFile.fromSingleUri(app, uri)
-                    val fName = docFile?.name ?: if (isBanner) "banner.jpg" else "cover.jpg"
-                    val fMime = app.contentResolver.getType(uri) ?: ZipAndFolderExtractor.mimeTypeFor(fName)
-                    val fBytes = ZipAndFolderExtractor.readUriBytes(app, uri)
-                    Triple(fName, fMime, fBytes)
+                    val resolvedName = docFile?.name ?: if (isBanner) "banner.jpg" else "cover.jpg"
+                    val resolvedMime = app.contentResolver.getType(uri) ?: ZipAndFolderExtractor.mimeTypeFor(resolvedName)
+                    val resolvedBytes = ZipAndFolderExtractor.readUriBytes(app, uri)
+                    Triple(resolvedName, resolvedMime, resolvedBytes)
                 }
                 val res = telegramClient.uploadImage(
                     botToken = config.telegramBotToken,
@@ -474,40 +475,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             showToast("Guarda la obra antes de importar ZIP/CBZ.", MessageTone.ERROR)
             return
         }
-        showToast("Preparando ${uris.size} archivo(s) en segundo plano...", MessageTone.INFO)
-
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                var queued = 0
-                var skippedNoNumber = 0
-                var failed = 0
-                var lastError = ""
+            var queued = 0
+            var skipped = 0
+            var failed = 0
+            var lastError = ""
+            showToast("Preparando ${uris.size} archivo(s)...", MessageTone.INFO)
 
+            withContext(Dispatchers.IO) {
                 for (uri in uris) {
-                    val docFile = try { DocumentFile.fromSingleUri(app, uri) } catch (_: Exception) { null }
-                    val name = docFile?.name ?: uri.lastPathSegment?.substringAfterLast('/') ?: "capitulo.cbz"
-                    val chapterNum = ChapterNumberParser.extract(name)
-                    if (chapterNum == null) {
-                        skippedNoNumber++
-                        continue
-                    }
-
                     try {
-                        // Copia única al almacenamiento interno: evita ANR, O(N²) y pérdida de permisos SAF.
-                        val localFile = ZipAndFolderExtractor.copyUriToQueueFile(app, uri, name)
-                        val pageCount = ZipAndFolderExtractor.listPagesFromArchiveFile(localFile).size
+                        val docFile = DocumentFile.fromSingleUri(app, uri)
+                        val name = docFile?.name ?: uri.lastPathSegment ?: "capitulo.cbz"
+                        val chapterNum = ChapterNumberParser.extract(name)
+                        if (chapterNum == null) {
+                            skipped++
+                            continue
+                        }
+                        val localFile = ZipAndFolderExtractor.copyArchiveToLocalQueue(app, uri, name)
+                        val pageCount = ZipFile(localFile).use {
+                            ZipAndFolderExtractor.listPagesFromZipFile(it).size
+                        }
                         if (pageCount == 0) {
                             localFile.delete()
                             failed++
-                            lastError = "$name no contiene imágenes válidas."
+                            lastError = "\"$name\" no contiene imágenes válidas."
                             continue
                         }
-                        val localUri = Uri.fromFile(localFile).toString()
-                        val sourceKey = "manual|$name|${localFile.length()}|${System.currentTimeMillis()}"
+                        val sourceKey = "manual|$uri|${System.currentTimeMillis()}"
                         db.uploadJobDao().insert(
                             UploadJobEntity(
                                 sourceKey = sourceKey,
-                                sourceUri = localUri,
+                                sourceUri = Uri.fromFile(localFile).toString(),
                                 sourceName = name,
                                 workId = ed.workId,
                                 workTitle = ed.title,
@@ -519,19 +518,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         queued++
                     } catch (e: Exception) {
                         failed++
-                        lastError = "$name: ${e.message ?: "error al leer"}"
-                        db.watcherLogDao().insert(
-                            WatcherLogEntity(level = "ERROR", tag = "Import", message = lastError)
-                        )
+                        lastError = e.message ?: "Error leyendo archivo"
                     }
                 }
-                Triple(queued, skippedNoNumber, Pair(failed, lastError))
             }
-
-            val queued = result.first
-            val skipped = result.second
-            val failed = result.third.first
-            val lastError = result.third.second
 
             if (queued > 0) {
                 WorkScheduler.enqueueUploadNow(app, _uiState.value.config.wifiOnlyUploads)
@@ -540,9 +530,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     if (failed > 0) add("$failed con error")
                 }
                 val suffix = if (extras.isNotEmpty()) " (${extras.joinToString(", ")})" else ""
-                showToast("$queued capítulo(s) añadido(s) a la cola$suffix.", MessageTone.SUCCESS)
+                showToast("$queued capítulo(s) añadido(s) a la cola.$suffix", MessageTone.SUCCESS)
             } else if (failed > 0) {
-                showToast("No se pudo importar: $lastError", MessageTone.ERROR)
+                showToast("Error al importar: $lastError", MessageTone.ERROR)
             } else {
                 showToast("No se detectó número de capítulo en los archivos.", MessageTone.ERROR)
             }
@@ -552,44 +542,39 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun enqueueZipForChapter(uri: Uri, chapterId: String, chapterNumber: Double) {
         val ed = _uiState.value.workEditor
         if (ed.workId.isBlank()) return
-        val chLabel = ChapterNumberParser.formatNumber(chapterNumber)
-        showToast("Preparando Cap. $chLabel...", MessageTone.INFO)
-
         viewModelScope.launch {
-            val outcome = withContext(Dispatchers.IO) {
-                try {
-                    val docFile = try { DocumentFile.fromSingleUri(app, uri) } catch (_: Exception) { null }
-                    val name = docFile?.name ?: "cap_$chLabel.cbz"
-                    val localFile = ZipAndFolderExtractor.copyUriToQueueFile(app, uri, name)
-                    val pageCount = ZipAndFolderExtractor.listPagesFromArchiveFile(localFile).size
-                    if (pageCount == 0) {
-                        localFile.delete()
-                        return@withContext Result.failure<Unit>(IllegalStateException("El archivo no contiene imágenes válidas."))
+            try {
+                val (name, localFile, pageCount) = withContext(Dispatchers.IO) {
+                    val docFile = DocumentFile.fromSingleUri(app, uri)
+                    val resolvedName = docFile?.name ?: "cap_${ChapterNumberParser.formatNumber(chapterNumber)}.cbz"
+                    val copied = ZipAndFolderExtractor.copyArchiveToLocalQueue(app, uri, resolvedName)
+                    val count = ZipFile(copied).use {
+                        ZipAndFolderExtractor.listPagesFromZipFile(it).size
                     }
-                    db.uploadJobDao().insert(
-                        UploadJobEntity(
-                            sourceKey = "manual|$name|${localFile.length()}|${System.currentTimeMillis()}",
-                            sourceUri = Uri.fromFile(localFile).toString(),
-                            sourceName = name,
-                            workId = ed.workId,
-                            workTitle = ed.title,
-                            chapterId = chapterId,
-                            chapterNumber = chapterNumber,
-                            status = JobStatus.QUEUED,
-                            totalPages = pageCount
-                        )
-                    )
-                    Result.success(Unit)
-                } catch (e: Exception) {
-                    Result.failure(e)
+                    Triple(resolvedName, copied, count)
                 }
-            }
-
-            outcome.onSuccess {
+                if (pageCount == 0) {
+                    localFile.delete()
+                    showToast("El archivo \"$name\" no contiene imágenes válidas.", MessageTone.ERROR)
+                    return@launch
+                }
+                db.uploadJobDao().insert(
+                    UploadJobEntity(
+                        sourceKey = "manual|$uri|${System.currentTimeMillis()}",
+                        sourceUri = Uri.fromFile(localFile).toString(),
+                        sourceName = name,
+                        workId = ed.workId,
+                        workTitle = ed.title,
+                        chapterId = chapterId,
+                        chapterNumber = chapterNumber,
+                        status = JobStatus.QUEUED,
+                        totalPages = pageCount
+                    )
+                )
                 WorkScheduler.enqueueUploadNow(app, _uiState.value.config.wifiOnlyUploads)
-                showToast("Cap. $chLabel encolado para subir.", MessageTone.SUCCESS)
-            }.onFailure { err ->
-                showToast("Error importando Cap. $chLabel: ${err.message}", MessageTone.ERROR)
+                showToast("Cap. ${ChapterNumberParser.formatNumber(chapterNumber)} encolado para subir.", MessageTone.SUCCESS)
+            } catch (e: Exception) {
+                showToast("Error al importar archivo: ${e.message}", MessageTone.ERROR)
             }
         }
     }
@@ -720,23 +705,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelJob(jobId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch {
             val job = db.uploadJobDao().getById(jobId)
-            if (job != null) {
-                ZipAndFolderExtractor.deleteLocalQueueFile(job.sourceUri)
-            }
             db.uploadJobDao().updateStatus(jobId, JobStatus.CANCELLED, "Cancelado por el usuario")
+            if (job != null) {
+                withContext(Dispatchers.IO) {
+                    ZipAndFolderExtractor.deleteLocalQueueFile(job.sourceUri)
+                }
+            }
             showToast("Tarea cancelada.", MessageTone.INFO)
         }
     }
 
     fun deleteJob(jobId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch {
             val job = db.uploadJobDao().getById(jobId)
-            if (job != null) {
-                ZipAndFolderExtractor.deleteLocalQueueFile(job.sourceUri)
-            }
             db.uploadJobDao().deleteById(jobId)
+            if (job != null) {
+                withContext(Dispatchers.IO) {
+                    ZipAndFolderExtractor.deleteLocalQueueFile(job.sourceUri)
+                }
+            }
         }
     }
 
@@ -792,10 +781,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val (name, mime, bytes) = withContext(Dispatchers.IO) {
                     val docFile = DocumentFile.fromSingleUri(app, uri)
-                    val fName = docFile?.name ?: "avatar.png"
-                    val fMime = app.contentResolver.getType(uri) ?: ZipAndFolderExtractor.mimeTypeFor(fName)
-                    val fBytes = ZipAndFolderExtractor.readUriBytes(app, uri)
-                    Triple(fName, fMime, fBytes)
+                    val resolvedName = docFile?.name ?: "avatar.png"
+                    val resolvedMime = app.contentResolver.getType(uri) ?: ZipAndFolderExtractor.mimeTypeFor(resolvedName)
+                    val resolvedBytes = ZipAndFolderExtractor.readUriBytes(app, uri)
+                    Triple(resolvedName, resolvedMime, resolvedBytes)
                 }
                 val res = telegramClient.uploadImage(
                     botToken = config.telegramBotToken,
