@@ -14,7 +14,11 @@ interface UploadJobDao {
             "chapterId, chapterNumber, status, uploadedPages, totalPages, failedPages, retryCount, " +
             "nextRetryAt, errorMessage, '[]' AS uploadedFileIdsJson, '[]' AS uploadedMessageIdsJson, " +
             "createdAt, updatedAt FROM upload_jobs " +
-            "ORDER BY CASE status WHEN 'UPLOADING' THEN 0 WHEN 'RATE_LIMITED' THEN 1 WHEN 'QUEUED' THEN 2 WHEN 'UNMATCHED' THEN 3 WHEN 'ERROR' THEN 4 ELSE 5 END, createdAt DESC " +
+            "ORDER BY " +
+            "CASE status WHEN 'UPLOADING' THEN 0 WHEN 'RATE_LIMITED' THEN 1 WHEN 'QUEUED' THEN 2 WHEN 'UNMATCHED' THEN 3 WHEN 'ERROR' THEN 4 ELSE 5 END ASC, " +
+            "CASE WHEN status IN ('UPLOADING', 'RATE_LIMITED', 'QUEUED') THEN LOWER(workTitle) ELSE '' END ASC, " +
+            "CASE WHEN status IN ('UPLOADING', 'RATE_LIMITED', 'QUEUED') THEN chapterNumber ELSE 0 END ASC, " +
+            "createdAt DESC, id ASC " +
             "LIMIT 150"
     )
     fun observeAll(): Flow<List<UploadJobEntity>>
@@ -28,7 +32,18 @@ interface UploadJobDao {
     )
     fun observeByWork(workId: String): Flow<List<UploadJobEntity>>
 
-    @Query("SELECT * FROM upload_jobs WHERE status IN ('QUEUED', 'UPLOADING', 'RATE_LIMITED') ORDER BY createdAt ASC LIMIT 1")
+    @Query(
+        "SELECT * FROM upload_jobs " +
+            "WHERE status IN ('QUEUED', 'UPLOADING', 'RATE_LIMITED') " +
+            "ORDER BY " +
+            "CASE status WHEN 'UPLOADING' THEN 0 WHEN 'RATE_LIMITED' THEN 1 ELSE 2 END ASC, " +
+            "LOWER(workTitle) ASC, " +
+            "workId ASC, " +
+            "chapterNumber ASC, " +
+            "createdAt ASC, " +
+            "id ASC " +
+            "LIMIT 1"
+    )
     suspend fun getNextRunnableJob(): UploadJobEntity?
 
     @Query("SELECT COUNT(*) FROM upload_jobs WHERE status IN ('QUEUED', 'UPLOADING', 'RATE_LIMITED')")
