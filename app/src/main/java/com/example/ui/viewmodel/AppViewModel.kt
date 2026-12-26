@@ -531,6 +531,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 } else emptySet()
 
+                val candidates = mutableListOf<Triple<Uri, String, Double>>()
                 for (uri in uris) {
                     try {
                         val docFile = DocumentFile.fromSingleUri(app, uri)
@@ -544,6 +545,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             skippedExisting++
                             continue
                         }
+                        candidates.add(Triple(uri, name, chapterNum))
+                    } catch (e: Exception) {
+                        failed++
+                        lastError = e.message ?: "Error leyendo archivo"
+                    }
+                }
+
+                // Orden numérico estricto: 0, 1, 2, ..., 9, 10, 11 (nunca 1, 10, 2)
+                candidates.sortWith { a, b ->
+                    val numCmp = a.third.compareTo(b.third)
+                    if (numCmp != 0) numCmp else ChapterNumberParser.naturalCompare(a.second, b.second)
+                }
+
+                for ((uri, name, chapterNum) in candidates) {
+                    try {
                         val localFile = ZipAndFolderExtractor.copyArchiveToLocalQueue(app, uri, name)
                         val pageCount = ZipFile(localFile).use {
                             ZipAndFolderExtractor.listPagesFromZipFile(it).size
