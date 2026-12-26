@@ -145,7 +145,18 @@ class FolderWatchWorker(
     ) {
         if (depth > MAX_SCAN_DEPTH) return
         val children = try {
-            dir.listFiles()
+            dir.listFiles().sortedWith { a, b ->
+                val nameA = a.name.orEmpty()
+                val nameB = b.name.orEmpty()
+                val numA = ChapterNumberParser.extract(nameA)
+                val numB = ChapterNumberParser.extract(nameB)
+                when {
+                    numA != null && numB != null && numA != numB -> numA.compareTo(numB)
+                    numA != null && numB == null -> -1
+                    numA == null && numB != null -> 1
+                    else -> ChapterNumberParser.naturalCompare(nameA, nameB)
+                }
+            }
         } catch (_: Exception) {
             return
         }
