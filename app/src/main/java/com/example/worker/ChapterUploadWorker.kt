@@ -13,6 +13,9 @@ import com.example.NebulaApplication
 import com.example.data.local.JobStatus
 import com.example.data.local.WatcherLogEntity
 import com.example.data.model.ChapterNumberParser
+import com.example.data.remote.FirebaseProvider
+import com.example.data.remote.NebulaNotificationError
+import com.example.data.remote.NotificationResult
 import com.example.data.remote.TelegramPermanentException
 import kotlinx.coroutines.delay
 import org.json.JSONArray
@@ -64,16 +67,20 @@ class ChapterUploadWorker(
                 // Cargar checkpoint si existe (para reanudar páginas/segmentos sin duplicar subidas)
                 var checkpoint = UploadCheckpointStore.load(applicationContext, job.id)
 
-                // 0. Verificación de seguridad: omitir si el capítulo ya tiene páginas subidas en Firestore
-                //    (solo cuando no es una subida explícita sobre un chapterId concreto desde el editor)
-                val existingChapter = if (job.chapterId.isBlank()) {
+                // 0. Consultar el estado inicial del capítulo en Firestore TANTO si el ID es automático
+                //    como si es explícito, para saber con certeza si estaba vacío antes de subir páginas.
+                val hasExplicitChapterId = job.chapterId.isNotBlank()
+                val existingChapter = if (hasExplicitChapterId) {
+                    app.firestoreRepo.fetchChapterById(config, job.workId, job.chapterId)
+                } else {
                     app.firestoreRepo.findChapterByNumber(config, job.workId, job.chapterNumber)
-                } else null
+                }
 
                 val hasPartialProgress = job.uploadedPages > 0 ||
                     (checkpoint != null && (checkpoint.completedPages.isNotEmpty() || checkpoint.inProgressPage != null))
 
-                if (existingChapter != null && existingChapter.pages.isNotEmpty() && !hasPartialProgress) {
+                // La omisión automática solo aplica cuando no es una subida explícita sobre un chapterId concreto desde el editor.
+                if (!hasExplicitChapterId && existingChapter != null && existingChapter.pages.isNotEmpty() && !hasPartialProgress) {
                     db.uploadJobDao().update(
                         job.copy(
                             chapterId = existingChapter.id,
@@ -123,7 +130,8 @@ class ChapterUploadWorker(
                     continue
                 }
 
-                // 2. Asegurar documento de capítulo en Firestore
+                // 2. Asegurar documento de capítulo en Firestore y registrar si es la primera publicación de páginas
+                val isFirstPublication = shouldNotifyAfterUpload(existingChapter?.pages?.size)
                 val chapterId = job.chapterId.ifBlank {
                     existingChapter?.id ?: app.firestoreRepo.ensureChapterExists(config, job.workId, job.chapterNumber)
                 }
@@ -317,7 +325,7 @@ class ChapterUploadWorker(
                                     db,
                                     "INFO",
                                     "Upload",
-                                    "$displayTitle pág. ${index + 1} >1 MB (${plan.originalWidth}x${plan.originalHeight}): dividiendo en ${plan.segmentCount} segmentos WebP."
+                                    "$displayTitle pág. ${index + 1} >15 MB (${plan.originalWidth}x${plan.originalHeight}): dividiendo en ${plan.segmentCount} segmentos WebP."
                                 )
                             } else {
                                 log(
@@ -590,10 +598,63 @@ class ChapterUploadWorker(
                     "Upload",
                     "$displayTitle publicado (${completedPages.size} páginas$segSuffix)."
                 )
+
+                // 7. Notificación push FCM (solo en la primera publicación real de páginas, con ID automático o explícito; jamás revierte la publicación)
+                var pushWarning: String? = null
+                var pushNotifTitle: String? = null
+                if (isFirstPublication) {
+                    if (config.notificationsWorkerUrl.isBlank()) {
+                        log(
+                            db,
+                            "INFO",
+                            "Push",
+                            "$displayTitle publicado. URL del Worker de notificaciones no configurada; se omitió el envío push."
+                        )
+                    } else {
+                        try {
+                            val auth = FirebaseProvider.getAuth(applicationContext, config)
+                            val pushRes = app.notificationsClient.notifyNewChapter(
+                                workerUrl = config.notificationsWorkerUrl,
+                                auth = auth,
+                                workId = job.workId,
+                                chapterId = chapterId
+                            )
+                            val outcome = classifyNotificationOutcome(pushRes, displayTitle)
+                            log(db, outcome.logLevel, "Push", outcome.logMessage)
+                            pushWarning = outcome.warningMessage
+                            pushNotifTitle = outcome.notificationTitle
+                        } catch (e: NebulaNotificationError) {
+                            pushWarning = "No se pudo enviar la notificación push: ${e.message}"
+                            pushNotifTitle = "Capítulo publicado (sin aviso push)"
+                            log(
+                                db,
+                                "WARN",
+                                "Push",
+                                "$displayTitle publicado, pero no se pudo enviar la notificación push: ${e.message}"
+                            )
+                        } catch (e: Exception) {
+                            pushWarning = "No se pudo enviar la notificación push: ${e.message ?: "error inesperado"}"
+                            pushNotifTitle = "Capítulo publicado (sin aviso push)"
+                            log(
+                                db,
+                                "WARN",
+                                "Push",
+                                "$displayTitle publicado, pero no se pudo enviar la notificación push: ${e.message}"
+                            )
+                        }
+                    }
+                }
+
+                val notifTitle = pushNotifTitle ?: "Capítulo publicado"
+                val notifBody = if (pushWarning != null) {
+                    "$displayTitle ya está en Nébula. $pushWarning"
+                } else {
+                    "$displayTitle (${completedPages.size} páginas) ya está disponible en Nébula."
+                }
                 NotificationHelper.notifyUploadComplete(
                     applicationContext,
-                    "Capítulo publicado",
-                    "$displayTitle (${completedPages.size} páginas) ya está disponible en Nébula.",
+                    notifTitle,
+                    notifBody,
                     NotificationHelper.NOTIF_WATCHER_ALERT_ID + (job.id.toInt() % 500)
                 )
             } catch (e: Exception) {
@@ -674,7 +735,82 @@ class ChapterUploadWorker(
 
     private fun longListToJson(list: List<Long>): String = JSONArray(list).toString()
 
+    data class NotificationOutcome(
+        val logLevel: String,
+        val logMessage: String,
+        val warningMessage: String? = null,
+        val notificationTitle: String? = null
+    )
+
     companion object {
         private const val SEGMENT_POST_UPLOAD_WAIT_MS = 2_000L
+
+        /**
+         * Solo se notifica cuando el capítulo no existía aún (null) o estaba vacío (0 páginas)
+         * antes de iniciar la subida, sin importar si el chapterId fue automático o explícito.
+         */
+        internal fun shouldNotifyAfterUpload(initialPageCount: Int?): Boolean {
+            return initialPageCount == null || initialPageCount == 0
+        }
+
+        /**
+         * Clasifica la respuesta del Worker asegurando que estados incompletos ("partial",
+         * "max_batches_reached" o done == false) nunca se presenten como envío exitoso.
+         */
+        internal fun classifyNotificationOutcome(
+            result: NotificationResult,
+            displayTitle: String
+        ): NotificationOutcome {
+            if (result.status == "max_batches_reached") {
+                val tokenNote = if (!result.batchToken.isNullOrBlank()) " (pendiente de reanudar)" else ""
+                val msg = "Notificación push incompleta: límite de lotes alcanzado (${result.sentCount} enviados, ${result.failureCount} fallidos)$tokenNote."
+                return NotificationOutcome(
+                    logLevel = "WARN",
+                    logMessage = "$displayTitle: $msg",
+                    warningMessage = msg,
+                    notificationTitle = "Capítulo publicado (aviso push incompleto)"
+                )
+            }
+
+            if (result.status == "partial" || !result.done) {
+                val tokenNote = if (!result.batchToken.isNullOrBlank()) " (pendiente de reanudar)" else ""
+                val msg = "Notificación push parcial/incompleta (${result.sentCount} enviados, ${result.failureCount} fallidos)$tokenNote."
+                return NotificationOutcome(
+                    logLevel = "WARN",
+                    logMessage = "$displayTitle: $msg",
+                    warningMessage = msg,
+                    notificationTitle = "Capítulo publicado (aviso push incompleto)"
+                )
+            }
+
+            if (!result.ok) {
+                val msg = "Notificación push no confirmada (estado '${result.status}', ${result.sentCount} enviados, ${result.failureCount} fallidos)."
+                return NotificationOutcome(
+                    logLevel = "WARN",
+                    logMessage = "$displayTitle: $msg",
+                    warningMessage = msg,
+                    notificationTitle = "Capítulo publicado (sin aviso push)"
+                )
+            }
+
+            return when (result.status) {
+                "sent" -> NotificationOutcome(
+                    logLevel = "SUCCESS",
+                    logMessage = "$displayTitle: notificación push enviada (${result.sentCount} enviados, ${result.failureCount} fallidos)."
+                )
+                "skipped_no_tokens" -> NotificationOutcome(
+                    logLevel = "INFO",
+                    logMessage = "$displayTitle: sin dispositivos suscritos para notificar."
+                )
+                "skipped_duplicate" -> NotificationOutcome(
+                    logLevel = "INFO",
+                    logMessage = "$displayTitle: notificación omitida (ya fue enviada anteriormente)."
+                )
+                else -> NotificationOutcome(
+                    logLevel = "INFO",
+                    logMessage = "$displayTitle: estado de notificación '${result.status}'."
+                )
+            }
+        }
     }
 }
