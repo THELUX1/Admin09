@@ -407,8 +407,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             try {
-                val num = firestoreRepo.createSingleChapter(_uiState.value.config, workId)
-                showToast("Capítulo ${ChapterNumberParser.formatNumber(num)} creado.", MessageTone.SUCCESS)
+                val created = firestoreRepo.createSingleChapter(_uiState.value.config, workId)
+                val chLabel = ChapterNumberParser.formatNumber(created.number)
+                showToast("Capítulo $chLabel creado.", MessageTone.SUCCESS)
                 loadChapters(workId)
             } catch (e: Exception) {
                 showToast("Error creando capítulo: ${e.message}", MessageTone.ERROR)
@@ -930,6 +931,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         firebaseAppId: String,
         adminUid: String,
         workerUrl: String,
+        notificationsWorkerUrl: String,
         telegramBotToken: String,
         telegramChatId: String,
         groqApiKey: String
@@ -944,12 +946,45 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 firebaseAppId = firebaseAppId,
                 adminUid = adminUid,
                 workerUrl = workerUrl,
+                notificationsWorkerUrl = notificationsWorkerUrl,
                 telegramBotToken = telegramBotToken,
                 telegramChatId = telegramChatId,
                 groqApiKey = groqApiKey
             )
             _uiState.update { it.copy(showFirebaseSetupOnLogin = false, authError = "") }
             showToast("Configuración guardada en el dispositivo.", MessageTone.SUCCESS)
+        }
+    }
+
+    fun testNotificationsWorker(workerUrl: String) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isTestingNotificationsWorker = true,
+                    notificationsWorkerStatusMessage = "Verificando Worker de notificaciones..."
+                )
+            }
+            try {
+                val health = app.notificationsClient.checkWorkerHealth(workerUrl)
+                val details = listOfNotNull(
+                    health.service.takeIf { it.isNotBlank() },
+                    health.mode.takeIf { it.isNotBlank() }
+                ).joinToString(" · ")
+                val suffix = if (details.isNotBlank()) " ($details)" else ""
+                _uiState.update {
+                    it.copy(
+                        isTestingNotificationsWorker = false,
+                        notificationsWorkerStatusMessage = "✅ Worker operativo$suffix"
+                    )
+                }
+            } catch (err: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isTestingNotificationsWorker = false,
+                        notificationsWorkerStatusMessage = "❌ ${err.message ?: "No se pudo conectar"}"
+                    )
+                }
+            }
         }
     }
 

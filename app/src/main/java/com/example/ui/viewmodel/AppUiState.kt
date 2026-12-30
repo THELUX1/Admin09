@@ -80,6 +80,8 @@ data class AppUiState(
     val lastScanTimestamp: Long = 0L,
     val isTestingTelegram: Boolean = false,
     val telegramStatusMessage: String = "",
+    val isTestingNotificationsWorker: Boolean = false,
+    val notificationsWorkerStatusMessage: String = "",
     val toast: ToastMessage? = null
 ) {
     val totalChapters: Int
