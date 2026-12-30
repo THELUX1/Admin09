@@ -76,6 +76,7 @@ fun LoginScreen(
         firebaseAppId: String,
         adminUid: String,
         workerUrl: String,
+        notificationsWorkerUrl: String,
         telegramBotToken: String,
         telegramChatId: String,
         groqApiKey: String
@@ -93,6 +94,7 @@ fun LoginScreen(
     var appId by remember(config.firebaseAppId) { mutableStateOf(config.firebaseAppId) }
     var adminUid by remember(config.adminUid) { mutableStateOf(config.adminUid) }
     var workerUrl by remember(config.workerUrl) { mutableStateOf(config.workerUrl) }
+    var notificationsWorkerUrl by remember(config.notificationsWorkerUrl) { mutableStateOf(config.notificationsWorkerUrl) }
     var botToken by remember(config.telegramBotToken) { mutableStateOf(config.telegramBotToken) }
     var chatId by remember(config.telegramChatId) { mutableStateOf(config.telegramChatId) }
     var groqKey by remember(config.groqApiKey) { mutableStateOf(config.groqApiKey) }
@@ -243,7 +245,14 @@ fun LoginScreen(
                         Spacer(Modifier.height(10.dp))
                         NebulaTextField(adminUid, { adminUid = it }, "Admin UID permitido")
                         Spacer(Modifier.height(10.dp))
-                        NebulaTextField(workerUrl, { workerUrl = it }, "Cloudflare Worker URL")
+                        NebulaTextField(workerUrl, { workerUrl = it }, "Cloudflare Worker URL (Imágenes Telegram)")
+                        Spacer(Modifier.height(10.dp))
+                        NebulaTextField(
+                            notificationsWorkerUrl,
+                            { notificationsWorkerUrl = it },
+                            "Worker de Notificaciones Push (opcional)",
+                            placeholder = "https://nebula-notifications.tu-subdominio.workers.dev"
+                        )
                         Spacer(Modifier.height(10.dp))
                         NebulaTextField(botToken, { botToken = it }, "Telegram Bot Token", placeholder = "123456:AA...")
                         Spacer(Modifier.height(10.dp))
@@ -256,7 +265,7 @@ fun LoginScreen(
                             onClick = {
                                 onSaveCredentials(
                                     apiKey, authDomain, projectId, storageBucket, senderId, appId,
-                                    adminUid, workerUrl, botToken, chatId, groqKey
+                                    adminUid, workerUrl, notificationsWorkerUrl, botToken, chatId, groqKey
                                 )
                             },
                             modifier = Modifier.testTag("login_save_config_button")

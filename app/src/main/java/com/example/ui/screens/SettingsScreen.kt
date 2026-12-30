@@ -12,6 +12,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Visibility
@@ -53,11 +54,13 @@ fun SettingsScreen(
         firebaseAppId: String,
         adminUid: String,
         workerUrl: String,
+        notificationsWorkerUrl: String,
         telegramBotToken: String,
         telegramChatId: String,
         groqApiKey: String
     ) -> Unit,
     onTestTelegram: (String) -> Unit,
+    onTestNotificationsWorker: (String) -> Unit,
     onSignOut: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -70,6 +73,7 @@ fun SettingsScreen(
     var appId by remember(cfg.firebaseAppId) { mutableStateOf(cfg.firebaseAppId) }
     var adminUid by remember(cfg.adminUid) { mutableStateOf(cfg.adminUid) }
     var workerUrl by remember(cfg.workerUrl) { mutableStateOf(cfg.workerUrl) }
+    var notificationsWorkerUrl by remember(cfg.notificationsWorkerUrl) { mutableStateOf(cfg.notificationsWorkerUrl) }
     var botToken by remember(cfg.telegramBotToken) { mutableStateOf(cfg.telegramBotToken) }
     var chatId by remember(cfg.telegramChatId) { mutableStateOf(cfg.telegramChatId) }
     var groqKey by remember(cfg.groqApiKey) { mutableStateOf(cfg.groqApiKey) }
@@ -157,7 +161,46 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 NebulaTextField(adminUid, { adminUid = it }, "Admin UID permitido")
                 Spacer(Modifier.height(10.dp))
-                NebulaTextField(workerUrl, { workerUrl = it }, "Cloudflare Worker URL")
+                NebulaTextField(workerUrl, { workerUrl = it }, "Cloudflare Worker URL (Imágenes Telegram)")
+            }
+        }
+
+        // Notificaciones Push (FCM)
+        item {
+            ObsidianCard {
+                Text("Notificaciones Push (FCM)", style = MaterialTheme.typography.titleMedium, color = NebulaGoldLight)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Solo se requiere la URL pública del Worker de notificaciones. Nunca pegues claves privadas de Firebase aquí.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NebulaMuted
+                )
+                Spacer(Modifier.height(10.dp))
+                NebulaTextField(
+                    value = notificationsWorkerUrl,
+                    onValueChange = { notificationsWorkerUrl = it },
+                    label = "Worker de Notificaciones Push (FCM)",
+                    placeholder = "https://nebula-notifications.tu-subdominio.workers.dev",
+                    modifier = Modifier.testTag("settings_notifications_worker_url_input")
+                )
+                Spacer(Modifier.height(10.dp))
+                SecondaryActionButton(
+                    text = if (uiState.isTestingNotificationsWorker) "Probando..." else "Probar Worker de notificaciones",
+                    onClick = { onTestNotificationsWorker(notificationsWorkerUrl) },
+                    enabled = !uiState.isTestingNotificationsWorker,
+                    icon = Icons.Rounded.NotificationsActive,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_test_notifications_worker_button")
+                )
+                if (uiState.notificationsWorkerStatusMessage.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = uiState.notificationsWorkerStatusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (uiState.notificationsWorkerStatusMessage.startsWith("✅")) NebulaGreen else NebulaRed
+                    )
+                }
             }
         }
 
@@ -182,7 +225,7 @@ fun SettingsScreen(
                 onClick = {
                     onSaveCredentials(
                         apiKey, authDomain, projectId, storageBucket, senderId, appId,
-                        adminUid, workerUrl, botToken, chatId, groqKey
+                        adminUid, workerUrl, notificationsWorkerUrl, botToken, chatId, groqKey
                     )
                 },
                 icon = Icons.Rounded.Save,
