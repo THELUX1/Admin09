@@ -28,6 +28,7 @@ class SettingsStore(private val context: Context) {
         val FIREBASE_APP_ID = stringPreferencesKey("firebase_app_id")
         val ADMIN_UID = stringPreferencesKey("admin_uid")
         val WORKER_URL = stringPreferencesKey("worker_url")
+        val NOTIFICATIONS_WORKER_URL = stringPreferencesKey("notifications_worker_url")
         val TELEGRAM_BOT_TOKEN = stringPreferencesKey("telegram_bot_token")
         val TELEGRAM_CHAT_ID = stringPreferencesKey("telegram_chat_id")
         val GROQ_API_KEY = stringPreferencesKey("groq_api_key")
@@ -50,6 +51,7 @@ class SettingsStore(private val context: Context) {
             firebaseAppId = prefs[Keys.FIREBASE_APP_ID].orIfBlank(BuildConfig.NEBULA_FIREBASE_APP_ID.ifBlank { "1:875656637210:web:2f8978871a7be4bcd31aa3" }),
             adminUid = prefs[Keys.ADMIN_UID].orIfBlank(BuildConfig.NEBULA_ADMIN_UID.ifBlank { "f5u3nXAQbLTVoDtR65MtclCgf0l1" }),
             workerUrl = prefs[Keys.WORKER_URL].orIfBlank(BuildConfig.NEBULA_WORKER_URL.ifBlank { "https://nebula-upload.cristiandeniz669.workers.dev" }),
+            notificationsWorkerUrl = prefs[Keys.NOTIFICATIONS_WORKER_URL].orIfBlank(BuildConfig.NEBULA_NOTIFICATIONS_WORKER_URL),
             telegramBotToken = prefs[Keys.TELEGRAM_BOT_TOKEN].orIfBlank(BuildConfig.TELEGRAM_BOT_TOKEN),
             telegramChatId = prefs[Keys.TELEGRAM_CHAT_ID].orIfBlank(BuildConfig.TELEGRAM_CHAT_ID),
             groqApiKey = prefs[Keys.GROQ_API_KEY].orIfBlank(BuildConfig.GROQ_API_KEY),
@@ -77,6 +79,7 @@ class SettingsStore(private val context: Context) {
         firebaseAppId: String,
         adminUid: String,
         workerUrl: String,
+        notificationsWorkerUrl: String = "",
         telegramBotToken: String,
         telegramChatId: String,
         groqApiKey: String
@@ -90,6 +93,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.FIREBASE_APP_ID] = firebaseAppId.trim()
             prefs[Keys.ADMIN_UID] = adminUid.trim()
             prefs[Keys.WORKER_URL] = workerUrl.trim().trimEnd('/')
+            prefs[Keys.NOTIFICATIONS_WORKER_URL] = notificationsWorkerUrl.trim().trimEnd('/')
             prefs[Keys.TELEGRAM_BOT_TOKEN] = telegramBotToken.trim()
             prefs[Keys.TELEGRAM_CHAT_ID] = telegramChatId.trim()
             prefs[Keys.GROQ_API_KEY] = groqApiKey.trim()
