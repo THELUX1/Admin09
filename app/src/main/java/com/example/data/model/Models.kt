@@ -12,6 +12,7 @@ data class NebulaConfig(
     val firebaseAppId: String = "1:875656637210:web:2f8978871a7be4bcd31aa3",
     val adminUid: String = "f5u3nXAQbLTVoDtR65MtclCgf0l1",
     val workerUrl: String = "https://nebula-upload.cristiandeniz669.workers.dev",
+    val notificationsWorkerUrl: String = "",
     val telegramBotToken: String = "",
     val telegramChatId: String = "",
     val groqApiKey: String = "",
