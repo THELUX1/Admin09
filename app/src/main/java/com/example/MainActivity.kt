@@ -287,6 +287,7 @@ private fun NebulaAdminApp(viewModel: AppViewModel) {
                             uiState = uiState,
                             onSaveCredentials = viewModel::saveCredentials,
                             onTestTelegram = viewModel::testTelegramConnection,
+                            onTestNotificationsWorker = viewModel::testNotificationsWorker,
                             onSignOut = viewModel::signOut,
                             modifier = Modifier
                                 .widthIn(max = 680.dp)

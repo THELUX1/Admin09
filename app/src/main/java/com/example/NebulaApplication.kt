@@ -5,6 +5,7 @@ import com.example.data.local.NebulaDatabase
 import com.example.data.local.SettingsStore
 import com.example.data.remote.GroqClient
 import com.example.data.remote.NebulaFirestoreRepo
+import com.example.data.remote.NebulaNotificationsClient
 import com.example.data.remote.TelegramClient
 import com.example.data.remote.TelegramRateLimiter
 import com.example.worker.NotificationHelper
@@ -22,6 +23,8 @@ class NebulaApplication : Application() {
         private set
     lateinit var groqClient: GroqClient
         private set
+    lateinit var notificationsClient: NebulaNotificationsClient
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -32,5 +35,6 @@ class NebulaApplication : Application() {
         rateLimiter = TelegramRateLimiter(database.telegramRateDao())
         telegramClient = TelegramClient(rateLimiter)
         groqClient = GroqClient()
+        notificationsClient = NebulaNotificationsClient()
     }
 }
