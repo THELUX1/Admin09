@@ -147,7 +147,12 @@ class NebulaFirestoreRepo(private val context: Context) {
         return snap.documents.map { it.toChapter() }
     }
 
-    suspend fun createSingleChapter(config: NebulaConfig, workId: String): Double {
+    data class CreatedChapter(
+        val id: String,
+        val number: Double
+    )
+
+    suspend fun createSingleChapter(config: NebulaConfig, workId: String): CreatedChapter {
         val existing = fetchChapters(config, workId)
         val nextNum = (existing.maxOfOrNull { it.number } ?: 0.0) + 1.0
         val firestore = db(config)
@@ -159,11 +164,11 @@ class NebulaFirestoreRepo(private val context: Context) {
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp()
         )
-        firestore.collection("works").document(workId).collection("chapters").add(data).await()
+        val ref = firestore.collection("works").document(workId).collection("chapters").add(data).await()
         incrementChaptersCount(firestore, workId, 1)
         touchChapters(config, workId)
         invalidateClientCache(config)
-        return nextNum
+        return CreatedChapter(id = ref.id, number = nextNum)
     }
 
     suspend fun createBatchChapters(config: NebulaConfig, workId: String, count: Int): Int {
@@ -291,6 +296,22 @@ class NebulaFirestoreRepo(private val context: Context) {
             val num = (doc.get("number") as? Number)?.toDouble()
             num != null && kotlin.math.abs(num - chapterNumber) < 0.0001
         }?.toChapter()
+    }
+
+    /**
+     * Obtiene un capítulo específico por su ID de documento en Firestore (null si no existe).
+     */
+    suspend fun fetchChapterById(config: NebulaConfig, workId: String, chapterId: String): Chapter? {
+        if (chapterId.isBlank()) return null
+        val snap = db(config)
+            .collection("works")
+            .document(workId)
+            .collection("chapters")
+            .document(chapterId)
+            .get()
+            .await()
+
+        return if (snap.exists()) snap.toChapter() else null
     }
 
     /**
