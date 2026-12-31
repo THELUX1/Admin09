@@ -1,6 +1,4 @@
-# Nébula Admin (Android)
-
-Aplicación Android nativa (Kotlin + Jetpack Compose + Material 3) que replica el panel de administración web de **Nébula** y añade **detección automática de nuevos capítulos en segundo plano** mediante **Storage Access Framework (SAF)**, **Room** y **WorkManager**.
+# Nébula Admin
 
 ## Características principales
 
